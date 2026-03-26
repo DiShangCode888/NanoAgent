@@ -1,0 +1,20 @@
+{
+  "name": "NanoAgent",
+  "description": "AI Agent with vLLM backend",
+  "providers": [
+    {
+      "name": "vllm",
+      "type": "vllm",
+      "baseUrl": "http://localhost:8000/v1",
+      "defaultModel": "qwen"
+    }
+  ],
+  "defaultModel": "qwen",
+  "permissions": {
+    "allow": ["read", "bash", "write", "edit"],
+    "deny": [],
+    "requireApproval": ["write", "bash"]
+  },
+  "skills": [],
+  "teammates": []
+}
