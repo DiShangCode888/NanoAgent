@@ -54,7 +54,7 @@ Replace the simple input-based interaction with a comprehensive command system t
 │  │                      Command Registry                            │   │
 │  │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐            │   │
 │  │  │  login   │ │  logout  │ │   help   │ │  clear   │            │   │
-│  │  │ provider │ │  model   │ │   exit   │ │  status  │            │   │
+│  │  │ provider │ │  model   │ │   exit   │ │  resume  │            │   │
 │  │  └──────────┘ └──────────┘ └──────────┘ └──────────┘            │   │
 │  │  • Command definitions & metadata                               │   │
 │  │  • Alias resolution                                             │   │
@@ -66,14 +66,14 @@ Replace the simple input-based interaction with a comprehensive command system t
                                     │ State Updates
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                      UI Layer (Ink-based)                               │
+│                      Components Layer                                    │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                         App.tsx                                  │   │
-│  │  • useInput hook (keyboard events: ESC, Ctrl+C, arrows)        │   │
-│  │  • TextInput component (user text input)                        │   │
-│  │  • Message rendering                                            │   │
-│  │  • Command JSX inline rendering                                 │   │
-│  │  • InputHistory (arrow key navigation)                          │   │
+│  │                      UI Components                                │   │
+│  │  • Message (UserMessage, AssistantMessage, ToolMessage...)      │   │
+│  │  • StatusLine (model, tokens, cost, context)                    │   │
+│  │  • SearchBox (reusable selection component)                     │   │
+│  │  • ToolProgress (tool execution indicator)                      │   │
+│  │  • Content Blocks (TextBlock, ThinkingBlock, ToolUseBlock)      │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -734,6 +734,7 @@ import { readFile, writeFile, mkdir, access } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
+import type { ProviderID } from '../types/provider.js'
 
 const CONFIG_DIR = '.agentloop'
 const CONFIG_FILE = 'config.json'
@@ -924,6 +925,12 @@ export async function setProviderBaseUrl(provider: ProviderID, baseUrl: string):
   config.providers[provider]!.baseUrl = baseUrl
   await writeConfig(config)
 }
+
+// Get custom base URL for provider
+export async function getProviderBaseUrl(provider: ProviderID): Promise<string | undefined> {
+  const config = await readConfig()
+  return config.providers[provider]?.baseUrl
+}
 ```
 
 **Security Notes:**
@@ -1110,7 +1117,7 @@ Each session file contains:
 }
 ```
 
-### 10. Commands Index (`src/commands/index.ts`)
+### 9. Commands Index (`src/commands/index.ts`)
 
 Central command exports and registration.
 
@@ -1150,7 +1157,7 @@ export { registry }
 export { getCommand, getAllCommands } from './registry.js'
 ```
 
-### 11. Built-in Commands
+### 10. Built-in Commands
 
 #### `/login` - Local JSX Command
 
@@ -1515,7 +1522,7 @@ export default function newSession(): LocalCommand {
 }
 ```
 
-### 12. App.tsx (Ink-based UI with Command Support)
+### 11. App.tsx (Ink-based UI with Command Support)
 
 > **Key Architecture Decision**: Use Ink's `useInput` and `TextInput` for all input handling. Do NOT use raw mode or separate input systems. This avoids the TerminalManager/Ink conflict.
 
@@ -1586,39 +1593,16 @@ const App: React.FC = () => {
     exit
   }), [provider, exit, commandState.cancelRef])
   
-  // Initialize dispatcher and commands
-  useEffect(() => {
-    initializeCommands()
-    dispatcherRef.current = new CommandDispatcher(registry, createDispatchContext())
-    
-    // Check for initial setup (use IIFE to handle async)
-    ;(async () => {
-      const configuredProviders = await getConfiguredProviders()
-      const hasEnvKey = process.env.ANTHROPIC_API_KEY || 
-                        process.env.OPENAI_API_KEY || 
-                        process.env.GOOGLE_API_KEY || 
-                        process.env.DEEPSEEK_API_KEY
-      
-      if (configuredProviders.length === 0 && !hasEnvKey) {
-        setMessages([{
-          role: 'system',
-          content: 'Welcome to AgentLoop! To get started, authenticate with an AI provider.'
-        }])
-        // Auto-trigger login command
-        await handleSubmit('/login')
-      } else {
-        const defaultProvider = await getDefaultProvider()
-        if (defaultProvider) {
-          setProvider(defaultProvider)
-        }
-      }
-    })()
-  }, [])
-  
   // Handle input submission
   const handleSubmit = useCallback(async (inputValue?: string) => {
     const value = (inputValue ?? input).trim()
     if (!value || isRunning || commandState.isActive) return
+    
+    // Ensure dispatcher is initialized
+    if (!dispatcherRef.current) {
+      console.error('Dispatcher not initialized')
+      return
+    }
     
     // Add to history
     historyRef.current.add(value)
@@ -1687,6 +1671,35 @@ const App: React.FC = () => {
       }
     }
   }, [input, isRunning, commandState.isActive, provider])
+  
+  // Initialize dispatcher and commands
+  useEffect(() => {
+    initializeCommands()
+    dispatcherRef.current = new CommandDispatcher(registry, createDispatchContext())
+    
+    // Check for initial setup (use IIFE to handle async)
+    ;(async () => {
+      const configuredProviders = await getConfiguredProviders()
+      const hasEnvKey = process.env.ANTHROPIC_API_KEY || 
+                        process.env.OPENAI_API_KEY || 
+                        process.env.GOOGLE_API_KEY || 
+                        process.env.DEEPSEEK_API_KEY
+      
+      if (configuredProviders.length === 0 && !hasEnvKey) {
+        setMessages([{
+          role: 'system',
+          content: 'Welcome to AgentLoop! To get started, authenticate with an AI provider.'
+        }])
+        // Auto-trigger login command
+        await handleSubmit('/login')
+      } else {
+        const defaultProvider = await getDefaultProvider()
+        if (defaultProvider) {
+          setProvider(defaultProvider)
+        }
+      }
+    })()
+  }, [handleSubmit])
   
   // Handle keyboard input
   useInput((inputKey, key) => {
@@ -1975,7 +1988,6 @@ src/
 ├── storage/                     # Storage Layer
 │   ├── config.ts               # Config file management (API keys, settings)
 │   └── session.ts              # Session/conversation persistence
-│   └── session.ts              # Session/conversation persistence
 ├── utils/                       # Shared Utilities
 │   ├── slashCommand.ts         # Slash command parser
 │   ├── validation.ts           # API key validation
@@ -2083,7 +2095,17 @@ export interface ToolMessage {
   timestamp?: string
 }
 
-export type Message = UserMessage | AssistantMessage | SystemMessage | ToolMessage
+export interface CommandMessage {
+  role: 'command'
+  content: string
+  metadata?: {
+    command?: string
+    isError?: boolean
+  }
+  timestamp?: string
+}
+
+export type Message = UserMessage | AssistantMessage | SystemMessage | ToolMessage | CommandMessage
 ```
 
 #### Message Component (`src/components/Message.tsx`)
@@ -2254,9 +2276,12 @@ export function ToolUseBlock({ block, verbose }: Props) {
   const toolColors: Record<string, string> = {
     file_read: 'green',
     file_write: 'yellow',
+    file_edit: 'yellow',
+    edit: 'yellow',
     bash: 'magenta',
     glob: 'cyan',
     grep: 'blue',
+    agent: 'magenta',
   }
   
   const color = toolColors[block.name] || 'white'
