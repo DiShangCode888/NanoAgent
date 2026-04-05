@@ -2445,7 +2445,235 @@ export function ToolProgress({ toolName, status, duration }: ToolProgressProps) 
 }
 ```
 
-### 4. File Structure Update
+### 4. SearchBox Component (`src/components/SearchBox.tsx`)
+
+A reusable component for navigating and selecting from a list of items. Used in `/resume`, `/history`, `/model`, `/provider` commands.
+
+```typescript
+import React, { useState, useEffect } from 'react'
+import { Box, Text, useInput } from 'ink'
+
+export interface SearchBoxProps<T> {
+  items: T[]
+  title: string
+  renderItem: (item: T, isSelected: boolean, index: number) => React.ReactNode
+  getItemKey: (item: T) => string
+  onSelect: (item: T) => void
+  onCancel?: () => void
+  emptyMessage?: string
+  loading?: boolean
+  loadingMessage?: string
+}
+
+export function SearchBox<T>({
+  items,
+  title,
+  renderItem,
+  getItemKey,
+  onSelect,
+  onCancel,
+  emptyMessage = 'No items found',
+  loading = false,
+  loadingMessage = 'Loading...',
+}: SearchBoxProps<T>) {
+  const [selectedIndex, setSelectedIndex] = useState(0)
+  
+  // Reset selection when items change
+  useEffect(() => {
+    setSelectedIndex(0)
+  }, [items])
+  
+  // Keyboard navigation
+  useInput(
+    (input, key) => {
+      if (key.upArrow) {
+        setSelectedIndex((prev) => Math.max(0, prev - 1))
+      }
+      
+      if (key.downArrow) {
+        setSelectedIndex((prev) => Math.min(items.length - 1, prev + 1))
+      }
+      
+      if (key.return && items[selectedIndex]) {
+        onSelect(items[selectedIndex]!)
+      }
+      
+      if (key.escape) {
+        onCancel?.()
+      }
+    },
+    { isActive: !loading && items.length > 0 }
+  )
+  
+  // Loading state
+  if (loading) {
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{loadingMessage}</Text>
+      </Box>
+    )
+  }
+  
+  // Empty state
+  if (items.length === 0) {
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{emptyMessage}</Text>
+      </Box>
+    )
+  }
+  
+  return (
+    <Box flexDirection="column">
+      {/* Title */}
+      <Text bold color="cyan">{title}</Text>
+      <Text dimColor> ↑↓ Navigate | Enter Select{onCancel ? ' | Esc Cancel' : ''}</Text>
+      <Text> </Text>
+      
+      {/* Items list */}
+      {items.map((item, index) => (
+        <Box key={getItemKey(item)}>
+          {renderItem(item, index === selectedIndex, index)}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+```
+
+#### Usage Examples
+
+**Session Selection (in /resume):**
+
+```typescript
+import { SearchBox } from '../components/SearchBox.js'
+import type { SessionMeta } from '../storage/session.js'
+
+function ResumeWizard({ onDone, context }) {
+  const [sessions, setSessions] = useState<SessionMeta[]>([])
+  const [loading, setLoading] = useState(true)
+  
+  useEffect(() => {
+    listSessions().then(list => {
+      setSessions(list)
+      setLoading(false)
+    })
+  }, [])
+  
+  return (
+    <SearchBox
+      items={sessions}
+      title="Select a session to resume:"
+      getItemKey={(s) => s.id}
+      renderItem={(session, isSelected) => (
+        <Box marginLeft={1}>
+          <Text color={isSelected ? 'cyan' : undefined}>
+            {isSelected ? '▸ ' : '  '}
+          </Text>
+          <Box flexDirection="column">
+            <Text bold={isSelected} color={isSelected ? 'white' : 'gray'}>
+              {session.title || 'Untitled session'}
+            </Text>
+            <Text dimColor>
+              {formatDate(session.updatedAt)} · {session.messageCount} messages · {session.provider}
+            </Text>
+          </Box>
+        </Box>
+      )}
+      onSelect={(session) => {
+        // Load and restore session
+        handleResume(session.id)
+      }}
+      onCancel={() => onDone('Resume cancelled')}
+      loading={loading}
+    />
+  )
+}
+```
+
+**Model Selection (in /model):**
+
+```typescript
+import { SearchBox } from '../components/SearchBox.js'
+
+const MODELS = {
+  anthropic: [
+    { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
+    { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet' },
+    { id: 'claude-3-haiku-20240307', name: 'Claude 3 Haiku' },
+  ],
+  openai: [
+    { id: 'gpt-4o', name: 'GPT-4o' },
+    { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
+    { id: 'o1-preview', name: 'O1 Preview' },
+  ],
+}
+
+function ModelPicker({ provider, onSelect, onCancel }) {
+  const models = MODELS[provider] || []
+  
+  return (
+    <SearchBox
+      items={models}
+      title="Select a model:"
+      getItemKey={(m) => m.id}
+      renderItem={(model, isSelected) => (
+        <Box marginLeft={1}>
+          <Text color={isSelected ? 'cyan' : undefined}>
+            {isSelected ? '▸ ' : '  '}
+          </Text>
+          <Text bold={isSelected}>{model.name}</Text>
+          <Text dimColor> ({model.id})</Text>
+        </Box>
+      )}
+      onSelect={(model) => onSelect(model.id)}
+      onCancel={onCancel}
+    />
+  )
+}
+```
+
+**Provider Selection (in /provider):**
+
+```typescript
+import { SearchBox } from '../components/SearchBox.js'
+import { getConfiguredProviders } from '../storage/config.js'
+
+const PROVIDER_INFO = {
+  anthropic: { name: 'Anthropic', defaultModel: 'claude-sonnet-4-20250514' },
+  openai: { name: 'OpenAI', defaultModel: 'gpt-4o' },
+  google: { name: 'Google AI', defaultModel: 'gemini-2.0-flash' },
+  deepseek: { name: 'DeepSeek', defaultModel: 'deepseek-chat' },
+}
+
+function ProviderPicker({ onSelect, onCancel }) {
+  const [configured, setConfigured] = useState<ProviderID[]>([])
+  const providers = Object.keys(PROVIDER_INFO) as ProviderID[]
+  
+  return (
+    <SearchBox
+      items={providers}
+      title="Select a provider:"
+      getItemKey={(p) => p}
+      renderItem={(provider, isSelected) => (
+        <Box marginLeft={1}>
+          <Text color={isSelected ? 'cyan' : undefined}>
+            {isSelected ? '▸ ' : '  '}
+          </Text>
+          <Text bold={isSelected}>{PROVIDER_INFO[provider].name}</Text>
+          {configured.includes(provider) && (
+            <Text color="green"> ✓ configured</Text>
+          )}
+        </Box>
+      )}
+      onSelect={(provider) => onSelect(provider)}
+      onCancel={onCancel}
+    />
+  )
+}
+```
+
+### 5. File Structure Update
 
 ```
 src/
@@ -2453,6 +2681,7 @@ src/
 │   ├── App.tsx                    # Main app
 │   ├── StatusLine.tsx             # Status bar
 │   ├── ToolProgress.tsx           # Tool execution indicator
+│   ├── SearchBox.tsx              # Reusable search/select component
 │   ├── Message.tsx                # Message router
 │   ├── messages/
 │   │   ├── UserMessage.tsx        # User message display
@@ -2470,7 +2699,7 @@ src/
 │   └── tool.ts
 ```
 
-### 5. Key Features
+### 6. Key Features
 
 **Message Rendering:**
 - Supports all content block types (text, thinking, tool_use, tool_result)
