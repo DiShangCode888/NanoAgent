@@ -1,22 +1,20 @@
 # Phase 1: Core File Operations Tools Design
 
 **Date**: 2026-04-05
-**Status**: Draft
+**Status**: Revised Draft
 **Tools**: FileEditTool, GlobTool, GrepTool
 
 ---
 
-## Overview
+## Design Principle
 
-Implement Phase 1 of Claude Code tool replication: three core file operation tools that enable basic coding workflows.
-
-**Strategy**: Direct copy of Claude Code implementation code, with type adaptation to AgentLoop's Tool interface. Strip cloud-dependent features (permissions, telemetry, LSP, VSCode SDK). Only adapt architecture when unavoidable.
+**Direct copy Claude Code implementation code**, only adapt types to AgentLoop's Tool interface. Strip cloud-dependent services (permissions, telemetry, LSP, VSCode SDK, TeamMemory, Skills). Keep all core logic, validation, error handling unchanged.
 
 ---
 
 ## Tool Interface
 
-AgentLoop uses a simplified Tool interface compared to Claude Code:
+AgentLoop's simplified interface:
 
 ```typescript
 interface Tool {
@@ -32,186 +30,175 @@ interface ToolResult {
 }
 ```
 
-**Key differences from Claude Code:**
-- No `buildTool()` wrapper with Zod schemas
-- No permission system
-- No state tracking (readFileState)
-- No UI render functions
-- No telemetry hooks
-
 ---
 
 ## FileEditTool
 
-### Purpose
+### Files to Copy from Claude Code
 
-Perform exact string replacement in files. Supports single replacement or replace-all mode.
+| Source File | Target | Copy Strategy |
+|-------------|--------|---------------|
+| `tools/FileEditTool/FileEditTool.ts` | `file-edit/index.ts` | Copy core logic, strip imports |
+| `tools/FileEditTool/utils.ts` | `file-edit/utils.ts` | Direct copy |
+| `tools/FileEditTool/types.ts` | `file-edit/types.ts` | Direct copy |
+| `tools/FileEditTool/prompt.ts` | `file-edit/prompt.ts` | Direct copy |
+| `utils/fileRead.ts` | `utils/fileRead.ts` | Direct copy |
+| `utils/diff.ts` | `utils/diff.ts` | Direct copy (strip telemetry) |
+| `utils/file.ts` (partial) | `utils/file.ts` | Copy: `findSimilarFile`, `suggestPathUnderCwd`, `getFileModificationTime`, `writeTextContent`, `convertLeadingTabsToSpaces`, `addLineNumbers` |
 
-### File Structure
-
-```
-agentloop/src/tools/
-├── file-edit/
-│   ├── index.ts       # Tool definition (AgentLoop interface)
-│   ├── utils.ts       # String matching and patch logic (from Claude Code)
-│   └── types.ts       # Simplified type definitions
-```
-
-### Input Schema
+### Input Schema (from types.ts)
 
 ```typescript
 {
-  type: 'object',
-  properties: {
-    file_path: {
-      type: 'string',
-      description: 'The absolute path to the file to modify'
-    },
-    old_string: {
-      type: 'string',
-      description: 'The text to replace'
-    },
-    new_string: {
-      type: 'string',
-      description: 'The text to replace it with (must be different from old_string)'
-    },
-    replace_all: {
-      type: 'boolean',
-      default: false,
-      description: 'Replace all occurrences of old_string (default false)'
-    }
-  },
-  required: ['file_path', 'old_string', 'new_string']
+  file_path: { type: 'string', description: 'The absolute path to the file to modify' },
+  old_string: { type: 'string', description: 'The text to replace' },
+  new_string: { type: 'string', description: 'The text to replace it with' },
+  replace_all: { type: 'boolean', default: false, description: 'Replace all occurrences' }
 }
 ```
 
-### Output Schema
+### Core Features to Keep
 
-```typescript
-{
-  type: 'object',
-  properties: {
-    filePath: { type: 'string' },
-    oldString: { type: 'string' },
-    newString: { type: 'string' },
-    originalFile: { type: 'string' },
-    structuredPatch: { type: 'array' },  // Diff hunks
-    replaceAll: { type: 'boolean' }
-  }
-}
-```
+| Feature | Source Location | Purpose |
+|---------|-----------------|---------|
+| **Quote normalization** | `utils.ts:31-37` | Handle curly quotes (`'`→`'`, `"`→`"`") |
+| **findActualString** | `utils.ts:73-93` | Find string with quote normalization |
+| **preserveQuoteStyle** | `utils.ts:104-136` | Keep file's typography style |
+| **Desanitization** | `utils.ts:531-550` | Handle `<fnr>`→`<function_results>` etc. |
+| **getPatchForEdit** | `utils.ts:234-350` | Generate diff patch |
+| **Line endings** | `fileRead.ts:51-66` | Detect CRLF/LF, preserve on write |
+| **Encoding detection** | `fileRead.ts:20-49` | Detect utf8/utf16le |
+| **File size limit** | `FileEditTool.ts:84` | MAX_EDIT_FILE_SIZE = 1GiB |
+| **UNC path security** | `FileEditTool.ts:176-181` | Skip fs ops for `\\` paths (Windows NTLM leak) |
+| **Timestamp check** | `FileEditTool.ts:289-310` | Detect concurrent modification |
+| **Notebook rejection** | `FileEditTool.ts:266-273` | Reject `.ipynb` edits |
+| **Similar file suggestion** | `FileEditTool.ts:230-238` | Suggest similar filename on ENOENT |
+| **Empty string validation** | `FileEditTool.ts:224-264` | Handle new file vs edit case |
 
-### Implementation Details
-
-#### Copy from Claude Code (utils.ts)
-
-| Function | Purpose | Keep |
-|----------|---------|------|
-| `normalizeQuotes()` | Convert curly quotes to straight | Yes |
-| `findActualString()` | Find string with quote normalization | Yes |
-| `preserveQuoteStyle()` | Preserve file's quote style in new_string | Yes |
-| `stripTrailingWhitespace()` | Clean trailing whitespace | Yes |
-| `getPatchForEdit()` | Generate diff patch | Yes |
-| `applyEditToFile()` | Apply edit to content | Yes |
-
-#### Strip from Claude Code
+### Features to Strip
 
 | Feature | Reason |
 |---------|--------|
-| Permission checks | AgentLoop has no permission system |
+| Permission checks | No permission system |
 | LSP notifications | No LSP integration |
 | VSCode SDK | No VSCode integration |
-| Telemetry | No data collection |
-| TeamMemory secrets check | No team memory system |
-| Skills directory discovery | No skills system |
-| FileHistory backup | No file history system |
-| `readFileState` tracking | No state tracking system |
+| Telemetry (`logEvent`) | No data collection |
+| TeamMemory secrets | No team memory system |
+| Skills discovery | No skills system |
+| FileHistory | No file history system |
+| `readFileState` tracking | **Keep simplified version** - see below |
 
-#### Atomic Write Implementation
+### Simplified readFileState
 
-**Requirement**: Prevent file corruption during crashes (Ctrl+C, process kill).
+Claude Code requires reading file before edit. Keep simplified version:
 
 ```typescript
-export async function atomicWriteFile(
-  filePath: string,
-  content: string,
-  encoding: BufferEncoding = 'utf8'
-): Promise<void> {
-  const tempFile = join(dirname(filePath), `.tmp-${randomUUID()}`)
+// In ToolExecutor context
+class ReadFileState {
+  private state = new Map<string, { timestamp: number; content: string }>()
   
-  try {
-    // Preserve original file permissions if exists
-    let mode: number | undefined
-    try {
-      const stats = await stat(filePath)
-      mode = stats.mode & 0o777
-    } catch {
-      // File doesn't exist, use default permissions
-    }
-    
-    await writeFile(tempFile, content, { encoding, mode })
-    await rename(tempFile, filePath)  // Atomic overwrite
-  } catch (error) {
-    // Cleanup temp file on failure
-    try { await unlink(tempFile) } catch {}
-    throw error
+  set(path: string, content: string) {
+    this.state.set(path, { timestamp: Date.now(), content })
+  }
+  
+  get(path: string) {
+    return this.state.get(path)
+  }
+  
+  has(path: string) {
+    return this.state.has(path)
   }
 }
 ```
 
-#### Encoding
+Validation: Check `readFileState.has(file_path)` before allowing edit.
 
-Force UTF-8 encoding for all file operations to prevent encoding issues with C++/CUDA source files.
+### Atomic Write (Keep from Claude Code)
 
-### Dependencies
+Claude Code's `writeTextContent` already handles atomic write:
 
-| Package | Version | Purpose |
-|---------|---------|---------|
-| `diff` | latest | Patch generation (`createPatch`, `structuredPatch`) |
+```typescript
+// From utils/file.ts - keep this implementation
+export function writeTextContent(
+  filePath: string,
+  content: string,
+  encoding: BufferEncoding = 'utf8',
+  lineEndings: LineEndingType = 'LF'
+): void {
+  // Convert line endings back if needed
+  const finalContent = lineEndings === 'CRLF' 
+    ? content.replaceAll('\n', '\r\n') 
+    : content
+  
+  // Atomic write with temp file + rename
+  // ... (copy exact implementation)
+}
+```
 
-### Error Handling
+### Error Codes (from FileEditTool.ts)
 
-| Error Case | Message |
-|------------|---------|
-| File doesn't exist | `File does not exist: {path}` |
-| old_string not found | `String to replace not found in file: {old_string}` |
-| Multiple matches without replace_all | `Found {n} matches, but replace_all is false` |
-| old_string == new_string | `No changes: old_string and new_string are identical` |
-| File too large (>1GB) | `File too large to edit` |
+| errorCode | Message |
+|-----------|---------|
+| 0 | Team memory secrets error |
+| 1 | old_string == new_string |
+| 2 | File in denied directory |
+| 3 | File exists with empty old_string |
+| 4 | File does not exist |
+| 5 | .ipynb file, use NotebookEditTool |
+| 6 | File not read before edit |
+| 7 | File modified since read |
+| 8 | String not found |
+| 9 | Multiple matches without replace_all |
+| 10 | File too large (>1GiB) |
 
 ---
 
 ## GlobTool
 
-### Purpose
+### Files to Copy from Claude Code
 
-Find files matching glob patterns in a directory.
+| Source File | Target | Copy Strategy |
+|-------------|--------|---------------|
+| `tools/GlobTool/GlobTool.ts` | `glob/index.ts` | Copy, strip imports |
+| `utils/glob.ts` | `utils/glob.ts` | **Direct copy** - uses ripgrep |
+| `utils/ripgrep.ts` | `utils/ripgrep.ts` | Copy (shared with GrepTool) |
 
-### File Structure
+### Implementation: Ripgrep `--files` (NOT npm glob)
 
-```
-agentloop/src/tools/
-├── glob/
-│   ├── index.ts       # Tool definition
-│   └── utils.ts       # Implementation (abstracted for future replacement)
+Claude Code uses `rg --files` for glob matching:
+
+```typescript
+// From utils/glob.ts:66-130
+export async function glob(
+  filePattern: string,
+  cwd: string,
+  { limit, offset }: { limit: number; offset: number },
+  abortSignal: AbortSignal,
+): Promise<{ files: string[]; truncated: boolean }> {
+  const args = [
+    '--files',
+    '--glob',
+    searchPattern,
+    '--sort=modified',
+    '--no-ignore',   // Default true
+    '--hidden',      // Default true
+  ]
+  
+  const allPaths = await ripGrep(args, searchDir, abortSignal)
+  
+  const truncated = allPaths.length > offset + limit
+  const files = allPaths.slice(offset, offset + limit)
+  
+  return { files, truncated }
+}
 ```
 
 ### Input Schema
 
 ```typescript
 {
-  type: 'object',
-  properties: {
-    pattern: {
-      type: 'string',
-      description: 'The glob pattern to match files against'
-    },
-    path: {
-      type: 'string',
-      description: 'The directory to search in. Defaults to current working directory.'
-    }
-  },
-  required: ['pattern']
+  pattern: { type: 'string', description: 'The glob pattern to match files against' },
+  path: { type: 'string', description: 'The directory to search in. Defaults to cwd.' }
 }
 ```
 
@@ -219,505 +206,326 @@ agentloop/src/tools/
 
 ```typescript
 {
-  type: 'object',
-  properties: {
-    filenames: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Array of file paths that match the pattern'
-    },
-    numFiles: {
-      type: 'number',
-      description: 'Total number of files found'
-    },
-    truncated: {
-      type: 'boolean',
-      description: 'Whether results were truncated (limited to 100 files)'
-    }
-  }
+  filenames: { type: 'array', items: { type: 'string' } },
+  numFiles: { type: 'number' },
+  durationMs: { type: 'number' },
+  truncated: { type: 'boolean' }
 }
 ```
 
-### Implementation Strategy
+### Environment Variables (Keep)
 
-**Current**: Use npm `glob` package (v11.0.0, already installed).
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `CLAUDE_CODE_GLOB_NO_IGNORE` | `true` | Don't respect .gitignore |
+| `CLAUDE_CODE_GLOB_HIDDEN` | `true` | Include hidden files |
+| `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS` | 20 (WSL: 60) | Timeout |
 
-**Architecture**: Abstract implementation in `utils.ts` for future replacement possibility.
+### Features to Strip
 
-```typescript
-// glob/utils.ts
-export async function globExecute(input: GlobInput): Promise<ToolResult> {
-  const { pattern, path = process.cwd() } = input
-  const limit = 100  // Prevent OOM
-  
-  const files = await globAsync(pattern, {
-    cwd: path,
-    absolute: true,
-    nodir: true,
-    ignore: DEFAULT_IGNORE_PATTERNS
-  })
-  
-  // Sort by modification time (most recent first)
-  const sortedFiles = await sortByMtime(files)
-  
-  const truncated = sortedFiles.length > limit
-  const resultFiles = sortedFiles.slice(0, limit)
-  
-  return {
-    content: formatGlobOutput(resultFiles, truncated)
-  }
-}
-```
-
-**Future replacement path**: If performance becomes bottleneck on large repos, replace `globExecute` with ripgrep-based implementation (`rg --files`) without changing `index.ts`.
-
-### Dependencies
-
-| Package | Version | Status |
-|---------|---------|--------|
-| `glob` | 11.0.0 | Already installed |
+- Permission context (toolPermissionContext)
+- Plugin cache exclusions (getGlobExclusionsForPluginCache)
 
 ---
 
 ## GrepTool
 
-### Purpose
+### Files to Copy from Claude Code
 
-Search file contents using regular expressions via ripgrep.
+| Source File | Target | Copy Strategy |
+|-------------|--------|---------------|
+| `tools/GrepTool/GrepTool.ts` | `grep/index.ts` | Copy, strip imports |
+| `utils/ripgrep.ts` | `utils/ripgrep.ts` | Shared with GlobTool |
 
-### File Structure
-
-```
-agentloop/src/tools/
-├── grep/
-│   ├── index.ts       # Tool definition
-│   ├── ripgrep.ts     # Ripgrep wrapper (simplified from Claude Code)
-│   └── utils.ts       # Argument building and output formatting
-```
-
-### Input Schema
+### Input Schema (Complete)
 
 ```typescript
 {
-  type: 'object',
-  properties: {
-    pattern: {
-      type: 'string',
-      description: 'The regular expression pattern to search for'
-    },
-    path: {
-      type: 'string',
-      description: 'File or directory to search in. Defaults to cwd.'
-    },
-    output_mode: {
-      type: 'string',
-      enum: ['content', 'files_with_matches', 'count'],
-      default: 'files_with_matches',
-      description: 'Output mode'
-    },
-    '-i': {
-      type: 'boolean',
-      description: 'Case insensitive search'
-    },
-    '-n': {
-      type: 'boolean',
-      default: true,
-      description: 'Show line numbers (content mode only)'
-    },
-    '-A': {
-      type: 'number',
-      description: 'Lines after match (content mode)'
-    },
-    '-B': {
-      type: 'number',
-      description: 'Lines before match (content mode)'
-    },
-    '-C': {
-      type: 'number',
-      description: 'Context lines around match'
-    },
-    head_limit: {
-      type: 'number',
-      default: 250,
-      description: 'Limit output lines. 0 = unlimited.'
-    },
-    offset: {
-      type: 'number',
-      default: 0,
-      description: 'Skip first N results'
-    },
-    multiline: {
-      type: 'boolean',
-      description: 'Enable multiline mode (. matches newlines)'
-    }
+  pattern: { type: 'string', description: 'The regex pattern to search' },
+  path: { type: 'string', description: 'File or directory to search. Defaults to cwd.' },
+  glob: { type: 'string', description: 'Glob pattern filter (e.g. "*.js", "*.{ts,tsx}")' },
+  output_mode: { 
+    type: 'string', 
+    enum: ['content', 'files_with_matches', 'count'],
+    default: 'files_with_matches'
   },
-  required: ['pattern']
+  '-B': { type: 'number', description: 'Lines before match' },
+  '-A': { type: 'number', description: 'Lines after match' },
+  '-C': { type: 'number', description: 'Context lines (alias)' },
+  context: { type: 'number', description: 'Context lines' },
+  '-n': { type: 'boolean', default: true, description: 'Show line numbers' },
+  '-i': { type: 'boolean', description: 'Case insensitive' },
+  type: { type: 'string', description: 'File type (js/py/rust/go/java etc.)' },
+  head_limit: { type: 'number', default: 250, description: 'Limit output. 0=unlimited.' },
+  offset: { type: 'number', default: 0, description: 'Skip first N results' },
+  multiline: { type: 'boolean', description: 'Enable multiline mode (. matches \\n)' }
 }
 ```
 
-### Output Schema
+### VCS Directories to Exclude (Complete List)
 
 ```typescript
-{
-  type: 'object',
-  properties: {
-    mode: { type: 'string', enum: ['content', 'files_with_matches', 'count'] },
-    numFiles: { type: 'number' },
-    filenames: { type: 'array', items: { type: 'string' } },
-    content: { type: 'string' },
-    numLines: { type: 'number' },
-    numMatches: { type: 'number' },
-    appliedLimit: { type: 'number' },
-    appliedOffset: { type: 'number' }
-  }
-}
-```
-
-### Implementation Details
-
-#### Ripgrep Wrapper (ripgrep.ts)
-
-Simplified version from Claude Code, removing:
-- Bundled/embedded mode support
-- macOS codesign logic
-- Telemetry hooks
-- EAGAIN retry logic (optional enhancement later)
-
-```typescript
-import { execFile } from 'child_process'
-import { promisify } from 'util'
-
-const execAsync = promisify(execFile)
-
-const MAX_BUFFER = 20_000_000  // 20MB
-const DEFAULT_TIMEOUT = 20_000  // 20 seconds
-
-export class RipgrepTimeoutError extends Error {
-  constructor(message: string, public partialResults: string[]) {
-    super(message)
-    this.name = 'RipgrepTimeoutError'
-  }
-}
-
-export async function ripGrep(
-  args: string[],
-  target: string,
-  timeout = DEFAULT_TIMEOUT
-): Promise<string[]> {
-  try {
-    const { stdout } = await execAsync('rg', [...args, target], {
-      maxBuffer: MAX_BUFFER,
-      timeout
-    })
-    return stdout.trim().split('\n').filter(Boolean)
-  } catch (error: any) {
-    // Exit code 1 = no matches (success)
-    if (error.code === 1) return []
-    
-    // Timeout
-    if (error.signal === 'SIGTERM' || error.signal === 'SIGKILL') {
-      const partial = error.stdout?.trim().split('\n').filter(Boolean) || []
-      if (partial.length === 0) {
-        throw new RipgrepTimeoutError(
-          `Search timed out after ${timeout / 1000}s`,
-          partial
-        )
-      }
-      return partial.slice(0, -1)  // Drop potentially incomplete last line
-    }
-    
-    throw error
-  }
-}
-```
-
-#### Security: Argument Injection Prevention
-
-```typescript
-// grep/utils.ts
-function buildRipgrepArgs(input: GrepInput): string[] {
-  const args: string[] = []
-  
-  // Pattern handling: prevent injection
-  if (input.pattern.startsWith('-')) {
-    args.push('-e', input.pattern)  // Use -e flag for patterns starting with dash
-  } else {
-    args.push(input.pattern)
-  }
-  
-  // ... rest of args
-  return args
-}
-```
-
-#### Default Ignore Patterns
-
-```typescript
-const DEFAULT_IGNORE_DIRS = [
+const VCS_DIRECTORIES_TO_EXCLUDE = [
   '.git',
   '.svn',
   '.hg',
   '.bzr',
-  'node_modules',
-  'build',
-  'dist',
-  'target',
-  '.cache'
+  '.jj',
+  '.sl'
 ]
-
-function buildRipgrepArgs(input: GrepInput): string[] {
-  const args = ['--hidden', '--smart-case', '--max-columns', '500']
-  
-  // Default exclusions
-  for (const dir of DEFAULT_IGNORE_DIRS) {
-    args.push('--glob', `!${dir}`)
-  }
-  
-  // ... output mode, context, etc.
-  return args
-}
 ```
 
-#### Output Formatting
+### Output Modes
 
-Three modes:
-1. **content**: Raw matching lines with line numbers
-2. **files_with_matches**: List of file paths (sorted by mtime)
-3. **count**: Match count per file
+| Mode | Ripgrep Flags | Output Format |
+|------|---------------|---------------|
+| `content` | `-n` (line numbers) | `path:line_num:content` |
+| `files_with_matches` | `-l` | List of file paths |
+| `count` | `-c` | `path:match_count` |
 
-Apply head_limit/offset pagination across all modes.
+### Default head_limit
 
-### System Dependencies
+- 250 (prevents context bloat)
+- Pass `head_limit: 0` for unlimited
 
-| Dependency | Installation |
-|------------|--------------|
-| ripgrep (`rg`) | System package: `brew install ripgrep` (macOS), `apt install ripgrep` (Linux), `scoop install ripgrep` (Windows) |
+### Features to Strip
 
-**Error handling**: If `rg` not found, return error message suggesting installation.
+- Permission context (toolPermissionContext)
+- Plugin cache exclusions (getGlobExclusionsForPluginCache)
+
+---
+
+## Ripgrep Wrapper
+
+### Files to Copy
+
+`utils/ripgrep.ts` - **Direct copy with stripped imports**
+
+### Key Features to Keep
+
+| Feature | Location | Purpose |
+|---------|----------|---------|
+| `ripGrep()` | 345-462 | Main search function |
+| `ripGrepStream()` | 295-342 | Stream results (optional) |
+| `RipgrepTimeoutError` | 98-106 | Timeout with partial results |
+| `EAGAIN retry` | 391-408 | Retry with `-j 1` single-thread |
+| `MAX_BUFFER_SIZE` | 80 | 20MB buffer limit |
+| AbortSignal integration | Throughout | Cancel long searches |
+| Platform-specific timeout | 129-133 | WSL: 60s, else: 20s |
+| Windows kill signal | 174-182 | SIGTERM→SIGKILL escalation |
+| Ripgrep availability test | 551-617 | First-use validation |
+| `codesignRipgrepIfNecessary` | 619-678 | macOS codesign (keep) |
+
+### Ripgrep Modes
+
+| Mode | When | Command |
+|------|------|---------|
+| `system` | `rg` in PATH | `rg` |
+| `builtin` | Vendored binary | `vendor/ripgrep/{arch}-{platform}/rg` |
+| `embedded` | Bun bundled | Bun with argv0='rg' |
+
+**AgentLoop**: Use `system` mode only (user installs ripgrep).
+
+### Error Handling
+
+| Error Code | Handling |
+|------------|----------|
+| 0 | Matches found |
+| 1 | No matches (success) |
+| 2 | Usage error |
+| ENOENT/EACCES/EPERM | Reject (critical) |
+| EAGAIN | Retry with `-j 1` |
+| Timeout | Return partial or throw RipgrepTimeoutError |
 
 ---
 
 ## Common Utilities
 
-### Path Utilities
+### Files to Create/Copy
 
-Create `agentloop/src/utils/path.ts` (or extend existing):
+| Source | Target | Content |
+|--------|--------|---------|
+| `utils/path.ts` | `utils/path.ts` | Copy: `expandPath`, `toRelativePath` |
+| `utils/file.ts` (partial) | `utils/file.ts` | Copy: `getFileModificationTime`, `findSimilarFile`, `suggestPathUnderCwd`, `writeTextContent`, `convertLeadingTabsToSpaces`, `addLineNumbers`, `formatFileSize` |
+| `utils/errors.ts` | `utils/errors.ts` | Copy: `isENOENT`, `errorMessage` |
+| `utils/platform.ts` | `utils/platform.ts` | Copy: `getPlatform` (detect WSL) |
+| `utils/fsOperations.ts` | `utils/fsOperations.ts` | Copy: `getFsImplementation` |
 
-```typescript
-export function expandPath(path: string): string {
-  // Handle ~ expansion
-  if (path.startsWith('~')) {
-    return join(homedir(), path.slice(1))
-  }
-  return isAbsolute(path) ? path : resolve(process.cwd(), path)
-}
-
-export function toRelativePath(absolutePath: string): string {
-  const cwd = process.cwd()
-  if (absolutePath.startsWith(cwd)) {
-    return absolutePath.slice(cwd.length + 1)
-  }
-  return absolutePath
-}
-```
-
-### File Utilities
-
-Create `agentloop/src/utils/file.ts`:
+### path.ts
 
 ```typescript
-export async function getFileModificationTime(path: string): number {
-  try {
-    const stats = await stat(path)
-    return stats.mtimeMs
-  } catch {
-    return 0
-  }
-}
-
-export async function sortByMtime(files: string[]): Promise<string[]> {
-  const withMtime = await Promise.all(
-    files.map(async f => [f, await getFileModificationTime(f)] as [string, number])
-  )
-  return withMtime
-    .sort((a, b) => b[1] - a[1])  // Most recent first
-    .map(([f]) => f)
-}
+// Copy from claude-code/src/utils/path.ts
+export function expandPath(path: string): string { ... }
+export function toRelativePath(absolutePath: string): string { ... }
 ```
 
----
-
-## Error Handling Strategy
-
-| Error Type | Handling |
-|------------|----------|
-| File not found | Return error message with suggestion (cwd hint) |
-| Permission denied | Return error message, suggest checking permissions |
-| Ripgrep not installed | Return error message with installation instructions |
-| Timeout | Return partial results or timeout error |
-| Invalid input | Validate in execute(), return error before processing |
-
----
-
-## Testing Strategy
-
-### Unit Tests
-
-Each tool should have corresponding test file:
-
-```
-agentloop/src/tools/
-├── file-edit/
-│   └── __tests__/index.test.ts
-├── glob/
-│   └── __tests__/index.test.ts
-├── grep/
-│   └── __tests__/index.test.ts
-```
-
-### Test Cases
-
-**FileEditTool:**
-- Replace single occurrence
-- Replace all occurrences
-- Handle curly quotes
-- File doesn't exist error
-- String not found error
-- Multiple matches without replace_all error
-- Atomic write recovery (simulate crash)
-
-**GlobTool:**
-- Simple pattern match
-- Recursive pattern
-- Path doesn't exist error
-- Result truncation
-- Sort by mtime
-
-**GrepTool:**
-- Search in files_with_matches mode
-- Search in content mode with line numbers
-- Search with context (-A/-B/-C)
-- Case insensitive search
-- Pagination (head_limit/offset)
-- Pattern injection safety
-- Ripgrep timeout handling
-
----
-
-## Integration Points
-
-### Tool Registration
-
-Update `agentloop/src/tools/index.ts`:
+### file.ts (Selected Functions)
 
 ```typescript
-import { FileReadTool } from './file-read.js'
-import { FileWriteTool } from './file-write.js'
-import { BashTool } from './bash.js'
-import { FileEditTool } from './file-edit/index.js'
-import { GlobTool } from './glob/index.js'
-import { GrepTool } from './grep/index.js'
-
-export function registerCoreTools(): void {
-  toolRegistry.register(FileReadTool)
-  toolRegistry.register(FileWriteTool)
-  toolRegistry.register(BashTool)
-  toolRegistry.register(FileEditTool)
-  toolRegistry.register(GlobTool)
-  toolRegistry.register(GrepTool)
-}
-```
-
-### Provider Adapter
-
-Existing adapters (`openai.ts`, `anthropic.ts`) already pass tool definitions to API. No changes needed.
-
----
-
-## Documentation
-
-### README Update
-
-Add tool documentation to AgentLoop README:
-
-```markdown
-## Tools
-
-AgentLoop provides the following tools:
-
-| Tool | Description |
-|------|-------------|
-| file_read | Read file contents |
-| file_write | Write new file or overwrite existing |
-| file_edit | Edit file by replacing exact strings |
-| bash | Execute shell commands |
-| glob | Find files matching pattern |
-| grep | Search file contents with regex |
-
-### System Requirements
-
-- **ripgrep**: Required for `grep` tool. Install via:
-  - macOS: `brew install ripgrep`
-  - Linux: `apt install ripgrep` or `yum install ripgrep`
-  - Windows: `scoop install ripgrep` or `choco install ripgrep`
+// Copy these functions from claude-code/src/utils/file.ts
+export function getFileModificationTime(path: string): number { ... }
+export function findSimilarFile(path: string): string | null { ... }
+export async function suggestPathUnderCwd(path: string): Promise<string | null> { ... }
+export function writeTextContent(...): void { ... }
+export function convertLeadingTabsToSpaces(content: string): string { ... }
+export function addLineNumbers({ content, startLine }: { content: string; startLine: number }): string { ... }
+export function formatFileSize(bytes: number): string { ... }
 ```
 
 ---
 
-## Risks and Mitigations
+## File Structure
 
-| Risk | Mitigation |
-|------|------------|
-| Ripgrep not installed | Graceful error with installation instructions |
-| Large file edit OOM | 1GB file size limit |
-| File corruption during write | Atomic write with temp file |
-| Pattern injection | -e flag for dash-prefixed patterns |
-| Search timeout | Configurable timeout, partial results on failure |
+```
+agentloop/src/
+├── utils/
+│   ├── path.ts             # expandPath, toRelativePath
+│   ├── file.ts             # getFileModificationTime, writeTextContent, etc.
+│   ├── fileRead.ts         # readFileSyncWithMetadata, detectLineEndings
+│   ├── diff.ts             # getPatchForDisplay, getPatchFromContents
+│   ├── ripgrep.ts          # ripGrep, RipgrepTimeoutError
+│   ├── glob.ts             # glob (uses ripgrep)
+│   ├── errors.ts           # isENOENT, errorMessage
+│   ├── platform.ts         # getPlatform
+│   └── fsOperations.ts     # getFsImplementation
+├── tools/
+│   ├── file-edit/
+│   │   ├── index.ts        # Tool definition
+│   │   ├── utils.ts        # String matching, patch logic
+│   │   ├── types.ts        # Input/output types
+│   │   └── prompt.ts       # Tool description
+│   ├── glob/
+│   │   └── index.ts        # Tool definition (uses utils/glob.ts)
+│   ├── grep/
+│   │   ├── index.ts        # Tool definition
+│   │   └── prompt.ts       # Tool description
+│   ├── file-read.ts        # Existing
+│   ├── file-write.ts       # Existing
+│   ├── bash.ts             # Existing
+│   ├── registry.ts         # Existing
+│   ├── executor.ts         # Existing (add ReadFileState)
+│   └── index.ts            # Register all tools
+```
 
 ---
 
-## Dependencies Summary
+## Dependencies
 
-### New npm Packages
+### npm Packages
 
-| Package | Purpose |
-|---------|---------|
-| `diff` | FileEditTool patch generation |
+| Package | Purpose | Version |
+|---------|---------|---------|
+| `diff` | Patch generation | latest |
+| `lodash-es` | memoize (ripgrep.ts) | latest |
+| `glob` npm package | **NOT USED** - use ripgrep instead | - |
 
 ### System Dependencies
 
-| Dependency | Purpose | Required |
-|------------|---------|----------|
-| ripgrep (`rg`) | GrepTool search engine | Yes (for grep tool) |
+| Dependency | Required | Installation |
+|------------|----------|--------------|
+| ripgrep (`rg`) | Yes | `brew install ripgrep` / `apt install ripgrep` |
 
-### Existing Packages (Reuse)
+---
 
-| Package | Purpose |
-|---------|---------|
-| `glob` | GlobTool implementation |
+## Features Summary
+
+### FileEditTool
+
+| Feature | Keep | Strip |
+|---------|------|-------|
+| Quote normalization | ✅ | - |
+| Desanitization | ✅ | - |
+| Line endings (CRLF/LF) | ✅ | - |
+| Encoding detection | ✅ | - |
+| File size limit (1GiB) | ✅ | - |
+| UNC path security | ✅ | - |
+| Timestamp check | ✅ | - |
+| Notebook rejection | ✅ | - |
+| Similar file suggestion | ✅ | - |
+| Empty string validation | ✅ | - |
+| Atomic write | ✅ | - |
+| readFileState check | ✅ (simplified) | - |
+| Permission checks | - | ✅ |
+| LSP notifications | - | ✅ |
+| VSCode SDK | - | ✅ |
+| Telemetry | - | ✅ |
+| TeamMemory | - | ✅ |
+| Skills | - | ✅ |
+| FileHistory | - | ✅ |
+
+### GlobTool
+
+| Feature | Keep | Strip |
+|---------|------|-------|
+| Ripgrep `--files` | ✅ | - |
+| Sort by mtime | ✅ | - |
+| Hidden files | ✅ | - |
+| No-ignore option | ✅ | - |
+| Result limit | ✅ | - |
+| AbortSignal | ✅ | - |
+| Permissions | - | ✅ |
+| Plugin cache | - | ✅ |
+
+### GrepTool
+
+| Feature | Keep | Strip |
+|---------|------|-------|
+| All output modes | ✅ | - |
+| Context lines (-A/-B/-C) | ✅ | - |
+| Case insensitive | ✅ | - |
+| File type filter | ✅ | - |
+| Glob filter | ✅ | - |
+| Multiline mode | ✅ | - |
+| Pagination (head_limit/offset) | ✅ | - |
+| VCS exclusions (6 dirs) | ✅ | - |
+| Max columns (500) | ✅ | - |
+| AbortSignal | ✅ | - |
+| EAGAIN retry | ✅ | - |
+| Timeout handling | ✅ | - |
+| Permissions | - | ✅ |
+| Plugin cache | - | ✅ |
 
 ---
 
 ## Implementation Order
 
-1. Add `diff` npm dependency
-2. Create `src/utils/path.ts` and `src/utils/file.ts`
-3. Implement `FileEditTool` (most complex, core utility)
-4. Implement `GlobTool` (simplest, npm package ready)
-5. Implement `GrepTool` (ripgrep wrapper)
-6. Update `tools/index.ts` registration
-7. Add unit tests
-8. Update README
+1. **Install dependencies**: `bun add diff lodash-es`
+2. **Copy utility files**:
+   - `utils/path.ts`
+   - `utils/file.ts` (partial)
+   - `utils/fileRead.ts`
+   - `utils/diff.ts`
+   - `utils/ripgrep.ts`
+   - `utils/glob.ts`
+   - `utils/errors.ts`
+   - `utils/platform.ts`
+   - `utils/fsOperations.ts`
+3. **Copy FileEditTool**:
+   - `tools/file-edit/types.ts`
+   - `tools/file-edit/utils.ts`
+   - `tools/file-edit/prompt.ts`
+   - `tools/file-edit/index.ts`
+4. **Copy GlobTool**:
+   - `tools/glob/index.ts`
+5. **Copy GrepTool**:
+   - `tools/grep/prompt.ts`
+   - `tools/grep/index.ts`
+6. **Update executor.ts**: Add ReadFileState
+7. **Update tools/index.ts**: Register new tools
+8. **Strip imports**: Remove cloud-service imports from copied files
+9. **Type adaptation**: Adapt Zod schemas to JSONSchema7
+10. **Test**: Verify all tools work
 
 ---
 
 ## Success Criteria
 
-After Phase 1 completion:
-
-- FileEditTool handles exact string replacement with atomic write
-- GlobTool finds files by pattern with mtime sorting
-- GrepTool searches content with all three output modes
-- All tools return proper error messages
-- Tests pass for all tools
-- README documents tools and ripgrep requirement
+- FileEditTool handles all validation cases (10 error codes)
+- FileEditTool preserves line endings and encoding
+- FileEditTool rejects concurrent modifications
+- GlobTool uses ripgrep `--files` (not npm glob)
+- GrepTool supports all 3 output modes + all parameters
+- GrepTool handles timeout with partial results
+- Ripgrep wrapper supports AbortSignal, EAGAIN retry
+- All tools work without cloud dependencies
+- Tests pass
