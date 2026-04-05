@@ -57,23 +57,34 @@ Replace the simple input-based interaction with a comprehensive command system t
 │  │  │ provider │ │  model   │ │   exit   │ │  status  │            │   │
 │  │  └──────────┘ └──────────┘ └──────────┘ └──────────┘            │   │
 │  │  • Command definitions & metadata                               │   │
-│  │  • Lazy loading support                                         │   │
 │  │  • Alias resolution                                             │   │
+│  │  • Lazy loading support                                         │   │
+│  │  • Command execution routing                                    │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
-                                    │ User Input
+                                    │ State Updates
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                          I/O Layer                                       │
+│                      UI Layer (Ink-based)                               │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                      Terminal Manager                            │   │
-│  │  • Raw Mode Input Handling                                      │   │
-│  │  • ANSI Escape Sequence Processing                              │   │
-│  │  • Keyboard Event Detection (Enter, Esc, Arrow keys)           │   │
-│  │  • Slash Command Parsing (/command args)                        │   │
-│  │  • Input History & Buffer Management                            │   │
-│  │  • Output Stream Control                                        │   │
+│  │                         App.tsx                                  │   │
+│  │  • useInput hook (keyboard events: ESC, Ctrl+C, arrows)        │   │
+│  │  • TextInput component (user text input)                        │   │
+│  │  • Message rendering                                            │   │
+│  │  • Command JSX inline rendering                                 │   │
+│  │  • InputHistory (arrow key navigation)                          │   │
+│  └─────────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      Utilities Layer                                    │
+│  ┌─────────────────────────────────────────────────────────────────┐   │
+│  │                    Terminal Utilities                            │   │
+│  │  • ANSI escape sequences (clearScreen, colors, cursor)         │   │
+│  │  • InputHistory class (command history management)              │   │
+│  │  • NO raw mode or direct stdin handling                         │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -264,7 +275,79 @@ export function isSlashCommand(input: string): boolean {
 }
 ```
 
-### 3. Command Dispatcher (`src/commands/dispatcher.ts`)
+### 3. API Key Validation (`src/utils/validation.ts`)
+
+Validates API keys by making a minimal test request to the provider.
+
+```typescript
+import Anthropic from '@anthropic-ai/sdk'
+import OpenAI from 'openai'
+import type { ProviderID } from '../types/provider.js'
+import { getProviderBaseUrl } from '../storage/config.js'
+
+// Validate API key by making a minimal test request
+export async function validateApiKey(provider: ProviderID, apiKey: string): Promise<boolean> {
+  try {
+    switch (provider) {
+      case 'anthropic': {
+        const baseUrl = await getProviderBaseUrl('anthropic')
+        const client = new Anthropic({ apiKey, baseURL: baseUrl })
+        // Minimal test request
+        await client.messages.create({
+          model: 'claude-3-haiku-20240307',
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'test' }]
+        })
+        return true
+      }
+      
+      case 'openai': {
+        const client = new OpenAI({ apiKey })
+        await client.chat.completions.create({
+          model: 'gpt-4o-mini',
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'test' }]
+        })
+        return true
+      }
+      
+      case 'google': {
+        // Google validation using fetch to Generative Language API
+        const response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ contents: [{ parts: [{ text: 'test' }] }] })
+          }
+        )
+        return response.ok
+      }
+      
+      case 'deepseek': {
+        const client = new OpenAI({ 
+          apiKey, 
+          baseURL: 'https://api.deepseek.com/v1' 
+        })
+        await client.chat.completions.create({
+          model: 'deepseek-chat',
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'test' }]
+        })
+        return true
+      }
+      
+      default:
+        return false
+    }
+  } catch (error) {
+    // Invalid key or network error
+    return false
+  }
+}
+```
+
+### 4. Command Dispatcher (`src/commands/dispatcher.ts`)
 
 Routes parsed commands to handlers and manages execution flow.
 
@@ -308,47 +391,14 @@ export class CommandDispatcher {
     this.context = context
   }
   
-  // Convenience method for App.tsx - dispatch slash command directly
+  // Main method for App.tsx - dispatch slash command
   async dispatchSlashCommand(name: string, args: string): Promise<DispatchResult> {
     return this.handleSlashCommand(name, args)
   }
   
-  // Convenience method for App.tsx - dispatch regular message
+  // Main method for App.tsx - dispatch regular message
   async dispatchMessage(content: string): Promise<DispatchResult> {
     return this.handleRegularMessage(content)
-  }
-  
-  // Main dispatch method - handles slash commands from App.tsx
-  async dispatch(parsedInput: ParsedInput): Promise<DispatchResult> {
-    switch (parsedInput.type) {
-      case 'key_event':
-        return this.handleKeyEvent(parsedInput.key!)
-      
-      case 'slash_command':
-        return this.handleSlashCommand(parsedInput.commandName!, parsedInput.commandArgs!)
-      
-      case 'regular_message':
-        return this.handleRegularMessage(parsedInput.content!)
-      
-      default:
-        return { success: false, error: 'Unknown input type' }
-    }
-  }
-  
-  // Handle keyboard events
-  private handleKeyEvent(key: string): DispatchResult {
-    switch (key) {
-      case 'escape':
-        this.context.exit()
-        return { success: true, shouldRender: false }
-      
-      case 'ctrl_c':
-        this.context.exit()
-        return { success: true, shouldRender: false }
-      
-      default:
-        return { success: false, shouldRender: false }
-    }
   }
   
   // Handle slash commands
@@ -437,12 +487,14 @@ export class CommandDispatcher {
     const cmdContext = this.createCommandContext(onDone)
     const jsx = await module.call(onDone, cmdContext, args)
     
-    // Set command state for inline rendering
+    // Set command state for inline rendering with cancel support
+    const cancelRef = { cancelled: false }
     this.context.setCommandState({
       isActive: true,
       command,
       args,
-      jsx
+      jsx,
+      cancelRef
     })
     
     return {
@@ -530,7 +582,7 @@ export class CommandDispatcher {
 }
 ```
 
-### 4. Command Registry (`src/commands/registry.ts`)
+### 5. Command Registry (`src/commands/registry.ts`)
 
 Central registry for all commands with lazy loading support.
 
@@ -607,10 +659,20 @@ class CommandRegistry {
   }
 }
 
+// Singleton instance
 export const registry = new CommandRegistry()
+
+// Helper functions for convenience
+export function getCommand(name: string): Command | undefined {
+  return registry.get(name)
+}
+
+export function getAllCommands(): Command[] {
+  return registry.getAll()
+}
 ```
 
-### 5. Command Context (`src/commands/types.ts`)
+### 6. Command Context (`src/commands/types.ts`)
 
 Shared context passed to all commands.
 
@@ -652,9 +714,18 @@ export type LocalJSXCommandCall = (
   context: CommandContext,
   args: string
 ) => Promise<React.ReactNode>
+
+// Command state for inline JSX rendering
+export interface CommandState {
+  isActive: boolean
+  command?: Command
+  args?: string
+  jsx?: React.ReactNode
+  cancelRef?: { cancelled: boolean }  // For ESC cancellation
+}
 ```
 
-### 6. Config Storage (`src/storage/config.ts`)
+### 7. Config Storage (`src/storage/config.ts`)
 
 File-based configuration storage with secure file permissions.
 
@@ -862,12 +933,14 @@ export async function setProviderBaseUrl(provider: ProviderID, baseUrl: string):
 - Only the owner can read/write the config
 - API keys are stored in plain text within the file, protected by file system permissions
 
-### 7. Commands Index (`src/commands/index.ts`)
+### 8. Commands Index (`src/commands/index.ts`)
 
 Central command exports and registration.
 
 ```typescript
-import { CommandRegistry } from './registry.js'
+// Import the singleton registry instance
+import { registry } from './registry.js'
+import type { Command } from './types.js'
 
 // Import all commands
 import login from './login/index.js'
@@ -878,9 +951,7 @@ import exit from './exit/index.js'
 import provider from './provider/index.js'
 import model from './model/index.js'
 
-// Initialize registry
-const registry = new CommandRegistry()
-
+// Register all commands with the singleton registry
 export function initializeCommands(): void {
   registry.register(login())
   registry.register(logout())
@@ -891,18 +962,12 @@ export function initializeCommands(): void {
   registry.register(model())
 }
 
-export function getCommand(name: string): Command | undefined {
-  return registry.get(name)
-}
-
-export function getAllCommands(): Command[] {
-  return registry.getAll()
-}
-
+// Re-export registry and types
 export { registry }
+export { getCommand, getAllCommands } from './registry.js'
 ```
 
-### 8. Built-in Commands
+### 9. Built-in Commands
 
 #### `/login` - Local JSX Command
 
@@ -920,6 +985,20 @@ export default function login(): LocalJSXCommand {
 }
 
 // src/commands/login/login.tsx
+import React, { useState } from 'react'
+import { Box, Text } from 'ink'
+import TextInput from 'ink-text-input'
+import { validateApiKey } from '../../utils/validation.js'
+import { saveApiKey } from '../../storage/config.js'
+import type { LocalJSXCommandOnDone, CommandContext } from '../types.js'
+import type { ProviderID } from '../../types/provider.js'
+
+interface LoginWizardProps {
+  onDone: LocalJSXCommandOnDone
+  context: CommandContext
+  initialProvider?: string
+}
+
 export async function call(
   onDone: LocalJSXCommandOnDone,
   context: CommandContext,
@@ -928,9 +1007,11 @@ export async function call(
   return <LoginWizard onDone={onDone} context={context} initialProvider={args} />
 }
 
-function LoginWizard({ onDone, context, initialProvider }) {
+function LoginWizard({ onDone, context, initialProvider }: LoginWizardProps) {
   const [step, setStep] = useState<'provider' | 'key' | 'validating' | 'done'>('provider')
-  const [selectedProvider, setSelectedProvider] = useState<ProviderID>(initialProvider || 'anthropic')
+  const [selectedProvider, setSelectedProvider] = useState<ProviderID>(
+    (initialProvider as ProviderID) || 'anthropic'
+  )
   const [apiKey, setApiKey] = useState('')
   const [error, setError] = useState<string | null>(null)
   
@@ -1063,7 +1144,7 @@ export default function model(): LocalJSXCommand {
 }
 ```
 
-### 9. App.tsx (Ink-based UI with Command Support)
+### 10. App.tsx (Ink-based UI with Command Support)
 
 > **Key Architecture Decision**: Use Ink's `useInput` and `TextInput` for all input handling. Do NOT use raw mode or separate input systems. This avoids the TerminalManager/Ink conflict.
 
@@ -1072,7 +1153,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { Box, Text, useApp, useInput } from 'ink'
 import TextInput from 'ink-text-input'
 import { CommandDispatcher } from '../commands/dispatcher.js'
-import { registry } from '../commands/index.js'
+import { registry, initializeCommands } from '../commands/index.js'
 import { InputHistory } from '../terminal/ansi.js'
 import { parseSlashCommand, isSlashCommand } from '../utils/slashCommand.js'
 import { 
@@ -1081,26 +1162,10 @@ import {
   saveApiKey,
   getConfiguredProviders 
 } from '../storage/config.js'
+import { validateApiKey } from '../utils/validation.js'
 import type { ProviderID } from '../types/provider.js'
-import type { Command, LocalCommandResult } from '../commands/types.js'
-
-interface Message {
-  role: 'user' | 'assistant' | 'tool' | 'system' | 'command'
-  content: string
-  metadata?: { 
-    tool?: string
-    isError?: boolean
-    command?: string
-  }
-}
-
-interface CommandState {
-  isActive: boolean
-  command?: Command
-  args?: string
-  jsx?: React.ReactNode
-  cancelRef?: { cancelled: boolean }  // For ESC cancellation
-}
+import type { Message } from '../types/message.js'
+import type { Command, CommandState, LocalCommandResult } from '../commands/types.js'
 
 const App: React.FC = () => {
   // State
@@ -1115,19 +1180,11 @@ const App: React.FC = () => {
   const { exit } = useApp()
   const historyRef = useRef(new InputHistory(100))
   const dispatcherRef = useRef<CommandDispatcher | null>(null)
-  const cancelRef = useRef<{ cancelled: boolean } | null>(null)
   
   // Create dispatcher context
   const createDispatchContext = useCallback(() => ({
     setMessages,
-    setCommandState: (state: CommandState) => {
-      // Create cancel ref for new commands
-      if (state.isActive && !state.cancelRef) {
-        state.cancelRef = { cancelled: false }
-        cancelRef.current = state.cancelRef
-      }
-      setCommandState(state)
-    },
+    setCommandState,
     setInput,
     clearInput: () => setInput(''),
     
@@ -1140,10 +1197,12 @@ const App: React.FC = () => {
       setProvider(p)
       if (m) setModel(m)
     },
-    hasProvider: () => provider !== null || !!process.env.ANTHROPIC_API_KEY,
+    hasProvider: () => provider !== null || 
+      !!(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || 
+         process.env.GOOGLE_API_KEY || process.env.DEEPSEEK_API_KEY),
     
     runAgent: async (message: string) => {
-      if (cancelRef.current?.cancelled) return
+      if (commandState.cancelRef?.cancelled) return
       setIsRunning(true)
       setError(null)
       try {
@@ -1154,33 +1213,36 @@ const App: React.FC = () => {
     },
     
     exit
-  }), [provider, exit])
+  }), [provider, exit, commandState.cancelRef])
   
-  // Initialize dispatcher
+  // Initialize dispatcher and commands
   useEffect(() => {
+    initializeCommands()
     dispatcherRef.current = new CommandDispatcher(registry, createDispatchContext())
-    checkInitialSetup()
-  }, [])
-  
-  // Check for initial setup on mount
-  async function checkInitialSetup() {
-    const configuredProviders = await getConfiguredProviders()
-    const hasEnvKey = process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY
     
-    if (configuredProviders.length === 0 && !hasEnvKey) {
-      setMessages([{
-        role: 'system',
-        content: 'Welcome to AgentLoop! To get started, authenticate with an AI provider.'
-      }])
-      // Auto-trigger login command
-      await handleSubmit('/login')
-    } else {
-      const defaultProvider = await getDefaultProvider()
-      if (defaultProvider) {
-        setProvider(defaultProvider)
+    // Check for initial setup (use IIFE to handle async)
+    ;(async () => {
+      const configuredProviders = await getConfiguredProviders()
+      const hasEnvKey = process.env.ANTHROPIC_API_KEY || 
+                        process.env.OPENAI_API_KEY || 
+                        process.env.GOOGLE_API_KEY || 
+                        process.env.DEEPSEEK_API_KEY
+      
+      if (configuredProviders.length === 0 && !hasEnvKey) {
+        setMessages([{
+          role: 'system',
+          content: 'Welcome to AgentLoop! To get started, authenticate with an AI provider.'
+        }])
+        // Auto-trigger login command
+        await handleSubmit('/login')
+      } else {
+        const defaultProvider = await getDefaultProvider()
+        if (defaultProvider) {
+          setProvider(defaultProvider)
+        }
       }
-    }
-  }
+    })()
+  }, [])
   
   // Handle input submission
   const handleSubmit = useCallback(async (inputValue?: string) => {
@@ -1230,7 +1292,11 @@ const App: React.FC = () => {
       }
     } else {
       // Regular message
-      if (!provider && !process.env.ANTHROPIC_API_KEY) {
+      if (!provider && 
+          !process.env.ANTHROPIC_API_KEY && 
+          !process.env.OPENAI_API_KEY && 
+          !process.env.GOOGLE_API_KEY && 
+          !process.env.DEEPSEEK_API_KEY) {
         setError('No provider configured. Use /login first.')
         return
       }
@@ -1257,8 +1323,8 @@ const App: React.FC = () => {
     if (key.escape) {
       if (commandState.isActive) {
         // Cancel the command
-        if (cancelRef.current) {
-          cancelRef.current.cancelled = true
+        if (commandState.cancelRef) {
+          commandState.cancelRef.cancelled = true
         }
         setCommandState({ isActive: false })
         setMessages(prev => [...prev, {
@@ -1276,9 +1342,22 @@ const App: React.FC = () => {
       exit()
     }
     
-    // Other keys ignored while running or command active
-    if (isRunning || commandState.isActive) return
-  }, { isActive: true })  // Always active to handle ESC and Ctrl+C
+    // Arrow keys for history navigation (only when not running or in command)
+    if (!isRunning && !commandState.isActive) {
+      if (key.upArrow) {
+        const historyItem = historyRef.current.navigate('up')
+        if (historyItem !== null) {
+          setInput(historyItem)
+        }
+      }
+      if (key.downArrow) {
+        const historyItem = historyRef.current.navigate('down')
+        if (historyItem !== null) {
+          setInput(historyItem)
+        }
+      }
+    }
+  }, { isActive: true })  // Always active to handle ESC, Ctrl+C, and arrows
   
   // Clear error after delay
   useEffect(() => {
@@ -1323,6 +1402,14 @@ const App: React.FC = () => {
               <Box>
                 <Text bold color="blue">Assistant: </Text>
                 <Text>{msg.content}</Text>
+              </Box>
+            )}
+            {msg.role === 'tool' && (
+              <Box marginLeft={2}>
+                <Text dimColor color={msg.metadata?.isError ? 'red' : 'gray'}>
+                  {msg.metadata?.tool ? `▸ ${msg.metadata.tool}: ` : '▸ '}
+                  {msg.content}
+                </Text>
               </Box>
             )}
             {msg.role === 'system' && (
@@ -1507,8 +1594,7 @@ src/
 │       ├── index.ts
 │       └── model.tsx
 ├── storage/                     # Storage Layer
-│   ├── config.ts               # Config file management (API keys, settings)
-│   └── history.ts              # Input history persistence
+│   └── config.ts               # Config file management (API keys, settings)
 ├── utils/                       # Shared Utilities
 │   ├── slashCommand.ts         # Slash command parser
 │   ├── validation.ts           # API key validation
