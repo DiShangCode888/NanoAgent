@@ -308,6 +308,16 @@ export class CommandDispatcher {
     this.context = context
   }
   
+  // Convenience method for App.tsx - dispatch slash command directly
+  async dispatchSlashCommand(name: string, args: string): Promise<DispatchResult> {
+    return this.handleSlashCommand(name, args)
+  }
+  
+  // Convenience method for App.tsx - dispatch regular message
+  async dispatchMessage(content: string): Promise<DispatchResult> {
+    return this.handleRegularMessage(content)
+  }
+  
   // Main dispatch method - handles slash commands from App.tsx
   async dispatch(parsedInput: ParsedInput): Promise<DispatchResult> {
     switch (parsedInput.type) {
@@ -456,7 +466,13 @@ export class CommandDispatcher {
     }])
     
     // Run agent with the prompt
-    const promptContent = promptBlocks.map(b => b.text).join('\n')
+    // ContentBlockParam is a union type from @anthropic-ai/sdk
+    // Extract text from text blocks, ignore other types (images, etc.)
+    const promptContent = promptBlocks
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map(b => b.text)
+      .join('\n')
+    
     await this.context.runAgent(promptContent)
     
     return {
@@ -514,11 +530,14 @@ export class CommandDispatcher {
 }
 ```
 
-### 3. Command Registry (`src/commands/registry.ts`)
+### 4. Command Registry (`src/commands/registry.ts`)
 
 Central registry for all commands with lazy loading support.
 
 ```typescript
+import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.js'
+import type { ProviderID } from '../types/provider.js'
+
 // Command types
 export type CommandType = 'prompt' | 'local' | 'local-jsx'
 
@@ -553,26 +572,51 @@ export interface LocalJSXCommand extends CommandBase {
 
 export type Command = PromptCommand | LocalCommand | LocalJSXCommand
 
-// Provider ID type - must be defined before use
-export type ProviderID = 'anthropic' | 'openai' | 'google' | 'deepseek'
-
-// Registry singleton
+// Registry singleton with full implementation
 class CommandRegistry {
   private commands = new Map<string, Command>()
   
-  register(command: Command): void
-  get(name: string): Command | undefined
-  getAll(): Command[]
-  findByAlias(alias: string): Command | undefined
+  register(command: Command): void {
+    this.commands.set(command.name, command)
+    // Also register aliases
+    if (command.aliases) {
+      for (const alias of command.aliases) {
+        this.commands.set(alias, command)
+      }
+    }
+  }
+  
+  get(name: string): Command | undefined {
+    return this.commands.get(name)
+  }
+  
+  getAll(): Command[] {
+    const seen = new Set<string>()
+    const result: Command[] = []
+    for (const cmd of this.commands.values()) {
+      if (!seen.has(cmd.name)) {
+        seen.add(cmd.name)
+        result.push(cmd)
+      }
+    }
+    return result
+  }
+  
+  findByAlias(alias: string): Command | undefined {
+    return this.commands.get(alias)
+  }
 }
+
+export const registry = new CommandRegistry()
 ```
 
-### 4. Command Context (`src/commands/types.ts`)
+### 5. Command Context (`src/commands/types.ts`)
 
 Shared context passed to all commands.
 
 ```typescript
-import { ProviderID } from '../types/provider.js'
+import type { ProviderID } from '../types/provider.js'
+import type { Message } from '../types/message.js'
 
 export interface CommandContext {
   // App state
@@ -610,7 +654,7 @@ export type LocalJSXCommandCall = (
 ) => Promise<React.ReactNode>
 ```
 
-### 5. Config Storage (`src/storage/config.ts`)
+### 6. Config Storage (`src/storage/config.ts`)
 
 File-based configuration storage with secure file permissions.
 
@@ -817,36 +861,6 @@ export async function setProviderBaseUrl(provider: ProviderID, baseUrl: string):
 - File permissions: `0600` (rw-------)
 - Only the owner can read/write the config
 - API keys are stored in plain text within the file, protected by file system permissions
-
-### 6. Slash Command Parser (`src/utils/slashCommand.ts`)
-
-```typescript
-export interface ParsedSlashCommand {
-  name: string
-  args: string
-}
-
-export function parseSlashCommand(input: string): ParsedSlashCommand | null {
-  const trimmed = input.trim()
-  if (!trimmed.startsWith('/')) return null
-  
-  const withoutSlash = trimmed.slice(1)
-  const firstSpace = withoutSlash.indexOf(' ')
-  
-  if (firstSpace === -1) {
-    return { name: withoutSlash, args: '' }
-  }
-  
-  return {
-    name: withoutSlash.slice(0, firstSpace),
-    args: withoutSlash.slice(firstSpace + 1).trim()
-  }
-}
-
-export function isSlashCommand(input: string): boolean {
-  return input.trim().startsWith('/')
-}
-```
 
 ### 7. Commands Index (`src/commands/index.ts`)
 
@@ -1239,7 +1253,7 @@ const App: React.FC = () => {
   
   // Handle keyboard input
   useInput((inputKey, key) => {
-    // ESC cancels active command
+    // ESC cancels active command OR exits
     if (key.escape) {
       if (commandState.isActive) {
         // Cancel the command
@@ -1253,15 +1267,18 @@ const App: React.FC = () => {
         }])
         return
       }
-      // Otherwise exit
+      // No active command - exit
       exit()
     }
     
-    // Ctrl+C always exits
+    // Ctrl+C always exits (even during agent run)
     if (key.ctrl && inputKey === 'c') {
       exit()
     }
-  }, { isActive: !isRunning })  // Only handle when not running
+    
+    // Other keys ignored while running or command active
+    if (isRunning || commandState.isActive) return
+  }, { isActive: true })  // Always active to handle ESC and Ctrl+C
   
   // Clear error after delay
   useEffect(() => {
