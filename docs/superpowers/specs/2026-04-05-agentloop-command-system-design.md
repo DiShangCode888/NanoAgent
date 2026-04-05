@@ -81,20 +81,20 @@ Replace the simple input-based interaction with a comprehensive command system t
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                       Storage Layer                                      │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                   Secure Storage (Keyring)                       │   │
-│  │  Service: "agentloop"                                           │   │
-│  │  Accounts:                                                      │   │
-│  │    • anthropic_api_key                                          │   │
-│  │    • openai_api_key                                             │   │
-│  │    • google_api_key                                             │   │
-│  │    • deepseek_api_key                                           │   │
-│  └─────────────────────────────────────────────────────────────────┐   │
-│  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │                    Provider Registry                            │   │
-│  │  • AnthropicAdapter                                             │   │
-│  │  • OpenAIAdapter                                                │   │
-│  │  • GoogleAdapter                                                │   │
-│  │  • DeepSeekAdapter                                              │   │
+│  │                   Config Storage (File-based)                    │   │
+│  │  Path: ~/.agentloop/config.json                                 │   │
+│  │  Permissions: 0600 (user read/write only)                       │   │
+│  │  Contents:                                                      │   │
+│  │    {                                                            │   │
+│  │      "providers": {                                             │   │
+│  │        "anthropic": { "apiKey": "sk-ant-..." },                │   │
+│  │        "openai": { "apiKey": "sk-..." },                       │   │
+│  │        "google": { "apiKey": "..." },                          │   │
+│  │        "deepseek": { "apiKey": "..." }                         │   │
+│  │      },                                                         │   │
+│  │      "defaultProvider": "anthropic",                            │   │
+│  │      "models": { "anthropic": "claude-sonnet-4-20250514" }     │   │
+│  │    }                                                            │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -672,31 +672,213 @@ export type LocalJSXCommandCall = (
 ) => Promise<React.ReactNode>
 ```
 
-### 3. Secure Storage (`src/utils/secureStorage.ts`)
+### 3. Config Storage (`src/storage/config.ts`)
 
-Cross-platform secure credential storage.
+File-based configuration storage with secure file permissions.
 
 ```typescript
-// Abstract storage interface
-export interface SecureStorage {
-  getPassword(service: string, account: string): Promise<string | null>
-  setPassword(service: string, account: string, password: string): Promise<void>
-  deletePassword(service: string, account: string): Promise<void>
+import { readFile, writeFile, mkdir, access } from 'fs/promises'
+import { existsSync } from 'fs'
+import { join } from 'path'
+import { homedir } from 'os'
+
+const CONFIG_DIR = '.agentloop'
+const CONFIG_FILE = 'config.json'
+
+export interface ProviderConfig {
+  apiKey?: string
+  model?: string
+  baseUrl?: string
 }
 
-// Platform-specific implementations
-// - macOS: Keychain via `security` CLI
-// - Linux: Secret Service API via `secret-tool` or libsecret
-// - Windows: Credential Manager via `credman` or WinCred
+export interface AgentLoopConfig {
+  providers: {
+    anthropic?: ProviderConfig
+    openai?: ProviderConfig
+    google?: ProviderConfig
+    deepseek?: ProviderConfig
+  }
+  defaultProvider?: ProviderID
+  models?: Record<ProviderID, string>
+  // Other app settings can be added here
+}
 
-export const secureStorage: SecureStorage
+// Default config
+const DEFAULT_CONFIG: AgentLoopConfig = {
+  providers: {},
+  defaultProvider: 'anthropic',
+  models: {
+    anthropic: 'claude-sonnet-4-20250514',
+    openai: 'gpt-4o',
+    google: 'gemini-2.0-flash',
+    deepseek: 'deepseek-chat'
+  }
+}
 
-// Helper functions for AgentLoop
-export async function getStoredApiKey(provider: ProviderID): Promise<string | null>
-export async function saveApiKey(provider: ProviderID, apiKey: string): Promise<void>
-export async function deleteApiKey(provider: ProviderID): Promise<void>
-export async function hasStoredApiKey(provider: ProviderID): Promise<boolean>
+// Get config file path
+function getConfigPath(): string {
+  return join(homedir(), CONFIG_DIR, CONFIG_FILE)
+}
+
+// Ensure config directory exists with secure permissions
+async function ensureConfigDir(): Promise<void> {
+  const configDir = join(homedir(), CONFIG_DIR)
+  
+  if (!existsSync(configDir)) {
+    await mkdir(configDir, { recursive: true, mode: 0o700 })  // rwx------ for dir
+  }
+}
+
+// Read config file
+export async function readConfig(): Promise<AgentLoopConfig> {
+  try {
+    const configPath = getConfigPath()
+    
+    if (!existsSync(configPath)) {
+      return { ...DEFAULT_CONFIG }
+    }
+    
+    const content = await readFile(configPath, 'utf-8')
+    const config = JSON.parse(content)
+    
+    return { ...DEFAULT_CONFIG, ...config }
+  } catch (error) {
+    // If read fails, return defaults
+    return { ...DEFAULT_CONFIG }
+  }
+}
+
+// Write config file with secure permissions
+export async function writeConfig(config: AgentLoopConfig): Promise<void> {
+  await ensureConfigDir()
+  
+  const configPath = getConfigPath()
+  const content = JSON.stringify(config, null, 2)
+  
+  // Write with 0600 permissions (user read/write only)
+  await writeFile(configPath, content, { mode: 0o600 })
+}
+
+// Get stored API key for a provider
+export async function getStoredApiKey(provider: ProviderID): Promise<string | null> {
+  const config = await readConfig()
+  return config.providers[provider]?.apiKey ?? null
+}
+
+// Save API key for a provider
+export async function saveApiKey(provider: ProviderID, apiKey: string): Promise<void> {
+  const config = await readConfig()
+  
+  if (!config.providers[provider]) {
+    config.providers[provider] = {}
+  }
+  
+  config.providers[provider]!.apiKey = apiKey
+  
+  // Set as default provider if no default set
+  if (!config.defaultProvider) {
+    config.defaultProvider = provider
+  }
+  
+  await writeConfig(config)
+}
+
+// Delete API key for a provider
+export async function deleteApiKey(provider: ProviderID): Promise<void> {
+  const config = await readConfig()
+  
+  if (config.providers[provider]) {
+    delete config.providers[provider]!.apiKey
+  }
+  
+  // Switch default provider if needed
+  if (config.defaultProvider === provider) {
+    const remainingProviders = Object.keys(config.providers).filter(
+      p => config.providers[p as ProviderID]?.apiKey
+    ) as ProviderID[]
+    
+    config.defaultProvider = remainingProviders[0] ?? undefined
+  }
+  
+  await writeConfig(config)
+}
+
+// Check if provider has stored API key
+export async function hasStoredApiKey(provider: ProviderID): Promise<boolean> {
+  const apiKey = await getStoredApiKey(provider)
+  return apiKey !== null && apiKey.length > 0
+}
+
+// Get all providers with stored credentials
+export async function getConfiguredProviders(): Promise<ProviderID[]> {
+  const config = await readConfig()
+  return Object.entries(config.providers)
+    .filter(([_, cfg]) => cfg?.apiKey)
+    .map(([provider]) => provider as ProviderID)
+}
+
+// Get default provider (first available if no default set)
+export async function getDefaultProvider(): Promise<ProviderID | null> {
+  const config = await readConfig()
+  
+  if (config.defaultProvider && config.providers[config.defaultProvider]?.apiKey) {
+    return config.defaultProvider
+  }
+  
+  const configured = await getConfiguredProviders()
+  return configured[0] ?? null
+}
+
+// Set default provider
+export async function setDefaultProvider(provider: ProviderID): Promise<void> {
+  const config = await readConfig()
+  config.defaultProvider = provider
+  await writeConfig(config)
+}
+
+// Get model for provider
+export async function getProviderModel(provider: ProviderID): Promise<string> {
+  const config = await readConfig()
+  return config.providers[provider]?.model ?? config.models?.[provider] ?? 'default'
+}
+
+// Set model for provider
+export async function setProviderModel(provider: ProviderID, model: string): Promise<void> {
+  const config = await readConfig()
+  
+  if (!config.providers[provider]) {
+    config.providers[provider] = {}
+  }
+  
+  config.providers[provider]!.model = model
+  
+  if (!config.models) {
+    config.models = {} as Record<ProviderID, string>
+  }
+  config.models[provider] = model
+  
+  await writeConfig(config)
+}
+
+// Set custom base URL for provider (for local deployment)
+export async function setProviderBaseUrl(provider: ProviderID, baseUrl: string): Promise<void> {
+  const config = await readConfig()
+  
+  if (!config.providers[provider]) {
+    config.providers[provider] = {}
+  }
+  
+  config.providers[provider]!.baseUrl = baseUrl
+  await writeConfig(config)
+}
 ```
+
+**Security Notes:**
+- Config file stored at `~/.agentloop/config.json`
+- Directory permissions: `0700` (rwx------)
+- File permissions: `0600` (rw-------)
+- Only the owner can read/write the config
+- API keys are stored in plain text within the file, protected by file system permissions
 
 ### 4. Slash Command Parser (`src/utils/slashCommand.ts`)
 
@@ -1363,8 +1545,7 @@ src/
 │   ├── manager.ts              # AgentManager class
 │   └── context.ts              # Agent context builder
 ├── storage/                     # Storage Layer
-│   ├── secureStorage.ts        # Keyring abstraction
-│   ├── config.ts               # App config persistence
+│   ├── config.ts               # Config file management (API keys, settings)
 │   └── history.ts              # Input history
 ├── utils/                       # Shared Utilities
 │   ├── validation.ts           # API key validation
@@ -1378,34 +1559,47 @@ src/
 
 ## Security Considerations
 
-1. **Keyring Storage**: API keys never written to disk in plain text
-2. **Memory Safety**: Keys cleared from memory when possible
+1. **File Permissions**: Config file stored with `0600` permissions (user read/write only)
+2. **Directory Permissions**: Config directory `~/.agentloop` with `0700` permissions
 3. **Input Masking**: API key input shows `*` characters
 4. **Validation**: Keys validated before storage (test API call)
+5. **Plain Text Warning**: API keys stored in plain text within config file, protected by file system permissions
+6. **Environment Variables**: Support reading from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc. with higher priority than config file
 
-## Platform Support
+## Config File Structure
 
-### macOS
-- Use `security` CLI for Keychain access
-- Service name: `agentloop`
-- Accessible from terminal apps
+**Location**: `~/.agentloop/config.json`
 
-### Linux
-- Use `secret-tool` (libsecret) or file-based fallback
-- Service name: `agentloop`
-- GNOME Keyring or compatible
-
-### Windows
-- Use Windows Credential Manager
-- Service name: `agentloop`
-- PowerShell/CMD compatible
+```json
+{
+  "providers": {
+    "anthropic": {
+      "apiKey": "sk-ant-api03-...",
+      "model": "claude-sonnet-4-20250514",
+      "baseUrl": "https://api.anthropic.com"
+    },
+    "openai": {
+      "apiKey": "sk-...",
+      "model": "gpt-4o"
+    }
+  },
+  "defaultProvider": "anthropic",
+  "models": {
+    "anthropic": "claude-sonnet-4-20250514",
+    "openai": "gpt-4o",
+    "google": "gemini-2.0-flash",
+    "deepseek": "deepseek-chat"
+  }
+}
+```
 
 ## Error Handling
 
-1. **Keyring unavailable**: Fall back to environment variables or in-memory only
+1. **Config file corrupted**: Show error, offer to reset config
 2. **Invalid API key**: Show inline error, allow retry
 3. **Network failure during validation**: Retry with exponential backoff
 4. **Provider unavailable**: Show helpful error message
+5. **Permission denied**: Warn user if config file permissions are too open
 
 ## Future Extensions
 
@@ -1419,7 +1613,8 @@ src/
 
 - [ ] App always renders UI, never exits early
 - [ ] `/login` renders inline form with provider selection
-- [ ] API keys stored securely in OS keyring
+- [ ] API keys stored in config file (`~/.agentloop/config.json`)
+- [ ] Config file has secure permissions (`0600`)
 - [ ] `/logout` removes stored credentials
 - [ ] `/help` shows all available commands
 - [ ] `/clear` clears conversation history
