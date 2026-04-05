@@ -1344,7 +1344,7 @@ export default function resume(): LocalJSXCommand {
 
 // src/commands/resume/resume.tsx
 import React, { useState, useEffect } from 'react'
-import { Box, Text } from 'ink'
+import { Box, Text, useInput } from 'ink'
 import { listSessions, loadSession } from '../../storage/session.js'
 import type { SessionMeta, Session } from '../../storage/session.js'
 import type { LocalJSXCommandOnDone, CommandContext } from '../types.js'
@@ -1365,39 +1365,118 @@ export async function call(
 
 function ResumeWizard({ onDone, context, sessionId }: ResumeWizardProps) {
   const [sessions, setSessions] = useState<SessionMeta[]>([])
-  const [selectedSession, setSelectedSession] = useState<Session | null>(null)
+  const [selectedIndex, setSelectedIndex] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   
   useEffect(() => {
     loadSessions()
   }, [])
   
+  // Keyboard navigation
+  useInput((input, key) => {
+    if (key.upArrow) {
+      setSelectedIndex(prev => Math.max(0, prev - 1))
+    }
+    if (key.downArrow) {
+      setSelectedIndex(prev => Math.min(sessions.length - 1, prev + 1))
+    }
+    if (key.return && sessions[selectedIndex]) {
+      handleResume(sessions[selectedIndex]!.id)
+    }
+    if (key.escape) {
+      onDone('Resume cancelled')
+    }
+  }, { isActive: !loading && sessions.length > 0 })
+  
   async function loadSessions() {
+    // If sessionId provided, load directly
+    if (sessionId) {
+      await handleResume(sessionId)
+      return
+    }
+    
     const list = await listSessions()
     setSessions(list)
     setLoading(false)
     
-    // If sessionId provided, load directly
-    if (sessionId) {
-      const session = await loadSession(sessionId)
-      if (session) {
-        handleResume(session)
-      }
+    if (list.length === 0) {
+      setError('No previous sessions found. Start a new conversation.')
+      setTimeout(() => onDone(''), 2000)
     }
   }
   
-  async function handleResume(session: Session) {
+  async function handleResume(id: string) {
+    const session = await loadSession(id)
+    if (!session) {
+      setError('Session not found')
+      return
+    }
+    
     // Restore messages to context
     context.setMessages(() => session.messages)
     context.switchProvider(session.provider, session.model)
-    onDone(`Resumed session: ${session.title}`, { shouldQuery: false })
+    onDone(`✓ Resumed: ${session.title}`, { shouldQuery: false })
+  }
+  
+  // Format date for display
+  function formatDate(dateStr: string): string {
+    const date = new Date(dateStr)
+    const now = new Date()
+    const diffMs = now.getTime() - date.getTime()
+    const diffMins = Math.floor(diffMs / 60000)
+    const diffHours = Math.floor(diffMs / 3600000)
+    const diffDays = Math.floor(diffMs / 86400000)
+    
+    if (diffMins < 1) return 'Just now'
+    if (diffMins < 60) return `${diffMins}m ago`
+    if (diffHours < 24) return `${diffHours}h ago`
+    if (diffDays < 7) return `${diffDays}d ago`
+    return date.toLocaleDateString()
   }
   
   if (loading) {
     return <Text dimColor>Loading sessions...</Text>
   }
   
-  // Render session list...
+  if (error) {
+    return <Text color="yellow">{error}</Text>
+  }
+  
+  if (sessions.length === 0) {
+    return <Text dimColor>No previous sessions found.</Text>
+  }
+  
+  return (
+    <Box flexDirection="column">
+      <Text bold color="cyan">Select a session to resume:</Text>
+      <Text dimColor> ↑↓ Navigate | Enter Select | Esc Cancel</Text>
+      <Text> </Text>
+      
+      {sessions.map((session, index) => (
+        <Box key={session.id} marginLeft={1}>
+          <Text color={index === selectedIndex ? 'cyan' : undefined}>
+            {index === selectedIndex ? '▸ ' : '  '}
+          </Text>
+          <Box flexDirection="column">
+            <Text 
+              bold={index === selectedIndex}
+              color={index === selectedIndex ? 'white' : 'gray'}
+            >
+              {session.title || 'Untitled session'}
+            </Text>
+            <Text dimColor>
+              {formatDate(session.updatedAt)} · {session.messageCount} messages · {session.provider}
+            </Text>
+          </Box>
+        </Box>
+      ))}
+      
+      {sessions.length === 0 && (
+        <Text dimColor>No sessions found</Text>
+      )}
+    </Box>
+  )
 }
 ```
 
