@@ -9,7 +9,7 @@ Replace the simple input-based interaction with a comprehensive command system t
 - Local JSX commands that render inline UI (for `/login` form, `/help` menu)
 - Command registry with metadata and lazy loading
 - Interactive onboarding when no API key is configured
-- Secure credential storage via system keyring
+- File-based credential storage with secure permissions
 
 ## Goals
 
@@ -17,7 +17,7 @@ Replace the simple input-based interaction with a comprehensive command system t
 2. **Slash command system** - User types `/command` to trigger actions
 3. **Inline rendering** - Commands can render React components in the conversation
 4. **Extensible registry** - Easy to add new commands
-5. **Secure persistence** - API keys stored in OS keyring
+5. **Secure persistence** - API keys stored in config file with 0600 permissions
 6. **Interactive onboarding** - Guided setup when first launching
 
 ## Architecture
@@ -102,25 +102,27 @@ Replace the simple input-based interaction with a comprehensive command system t
 ### Data Flow
 
 ```
-User Types Input → TerminalManager captures
+User Types Input → Ink's TextInput captures
+         ↓
+    handleSubmit() in App.tsx
          ↓
     Parse Input (slash command vs regular message)
          ↓
-    CommandDispatcher.receive(parsedInput)
+    CommandDispatcher.dispatchSlashCommand() or dispatchMessage()
          ↓
     ┌─────────────────────────────────────┐
     │ If slash command:                   │
     │   → Registry.get(commandName)       │
     │   → Execute command handler         │
-    │   → Return result/error             │
+    │   → Return result/error/jsx         │
     │                                     │
     │ If regular message:                 │
     │   → Check provider configured       │
-    │   → AgentManager.run(message)       │
+    │   → AgentLoop.run(message)          │
     │   → Stream events to UI             │
     └─────────────────────────────────────┘
          ↓
-    Update React State via callbacks
+    Update React State via setState
          ↓
     App.tsx renders UI
 ```
@@ -128,210 +130,141 @@ User Types Input → TerminalManager captures
 ### Key Principles
 
 1. **Single Responsibility**
-   - TerminalManager: Only I/O, never business logic
+   - App.tsx: Handles UI rendering + input via Ink hooks
    - CommandDispatcher: Only routing, never rendering
-   - App.tsx: Only rendering, never parsing
+   - Commands: Only logic, delegated to handlers
 
 2. **Unidirectional Data Flow**
-   - Input: TerminalManager → CommandDispatcher → Registry/Agent
-   - Output: Handlers → Callbacks → App.tsx State → Render
+   - Input: Ink TextInput → handleSubmit → Dispatcher
+   - Output: Handlers → setState → Render
 
 3. **Event-Driven Communication**
-   - TerminalManager emits parsed input events
-   - CommandDispatcher emits command execution events
-   - AgentManager emits streaming events (text, tool_use, done)
+   - User input captured by Ink's useInput/TextInput
+   - CommandDispatcher routes commands to handlers
+   - AgentLoop emits streaming events (text, tool_use, done)
 
 ## Component Design
 
-### 1. Terminal Manager (`src/terminal/manager.ts`)
+### 1. Terminal Utilities (`src/terminal/ansi.ts`)
 
-Handles all low-level terminal I/O, input parsing, and keyboard event detection.
+Pure utility functions for terminal output. **Input handling is delegated to Ink.**
+
+> **Architecture Decision**: Ink already handles raw mode input via `useInput` and `TextInput`. We do NOT create a separate input system. TerminalManager is a utility class for ANSI escape sequences only.
 
 ```typescript
-export interface TerminalConfig {
-  rawMode: boolean
-  historySize: number
-  autoComplete: boolean
-}
-
-export interface ParsedInput {
-  type: 'slash_command' | 'regular_message' | 'key_event'
-  content?: string
-  commandName?: string
-  commandArgs?: string
-  key?: string  // For keyboard events (Enter, Esc, ArrowUp, etc.)
-}
-
-export interface InputHistory {
-  items: string[]
-  currentIndex: number
-  maxItems: number
-}
-
-export class TerminalManager {
-  private inputBuffer: string = ''
-  private history: InputHistory
-  private config: TerminalConfig
-  
-  constructor(config: TerminalConfig) {
-    this.config = config
-    this.history = { items: [], currentIndex: -1, maxItems: config.historySize }
-    
-    // Enable raw mode for direct keyboard access
-    if (config.rawMode && process.stdin.isTTY) {
-      process.stdin.setRawMode(true)
-      process.stdin.resume()
-      process.stdin.setEncoding('utf8')
-    }
-  }
-  
-  // Main input loop - returns parsed input events
-  async* getInputStream(): AsyncGenerator<ParsedInput> {
-    for await (const chunk of process.stdin) {
-      const parsed = this.parseChunk(chunk)
-      if (parsed) yield parsed
-    }
-  }
-  
-  // Parse raw input chunk
-  private parseChunk(chunk: string): ParsedInput | null {
-    // Handle special keys
-    if (chunk === '\r' || chunk === '\n') {
-      return this.handleEnter()
-    }
-    if (chunk === '\x1b') {  // ESC
-      return { type: 'key_event', key: 'escape' }
-    }
-    if (chunk === '\x1b[A') {  // Arrow Up
-      return { type: 'key_event', key: 'arrow_up' }
-    }
-    if (chunk === '\x1b[B') {  // Arrow Down
-      return { type: 'key_event', key: 'arrow_down' }
-    }
-    if (chunk === '\x03') {  // Ctrl+C
-      return { type: 'key_event', key: 'ctrl_c' }
-    }
-    
-    // Handle regular input
-    this.inputBuffer += chunk
-    
-    // Check if current buffer is a slash command
-    if (this.inputBuffer.trim().startsWith('/')) {
-      const slashParsed = this.parseSlashCommand(this.inputBuffer)
-      if (slashParsed) {
-        // Don't yield yet - wait for Enter
-        // Just update internal state
-      }
-    }
-    
-    return null  // Input not complete yet
-  }
-  
-  // Handle Enter key - finalize input
-  private handleEnter(): ParsedInput {
-    const input = this.inputBuffer.trim()
-    this.inputBuffer = ''
-    
-    // Add to history
-    if (input && !this.history.items.includes(input)) {
-      this.history.items.push(input)
-      if (this.history.items.length > this.history.maxItems) {
-        this.history.items.shift()
-      }
-    }
-    
-    // Parse final input
-    if (input.startsWith('/')) {
-      const parsed = this.parseSlashCommand(input)
-      if (parsed) {
-        return {
-          type: 'slash_command',
-          commandName: parsed.name,
-          commandArgs: parsed.args,
-          content: input
-        }
-      }
-    }
-    
-    return { type: 'regular_message', content: input }
-  }
-  
-  // Parse slash command format: /command-name arg1 arg2 ...
-  private parseSlashCommand(input: string): { name: string; args: string } | null {
-    const trimmed = input.trim()
-    if (!trimmed.startsWith('/')) return null
-    
-    const withoutSlash = trimmed.slice(1)
-    const firstSpace = withoutSlash.indexOf(' ')
-    
-    if (firstSpace === -1) {
-      return { name: withoutSlash.toLowerCase(), args: '' }
-    }
-    
-    return {
-      name: withoutSlash.slice(0, firstSpace).toLowerCase(),
-      args: withoutSlash.slice(firstSpace + 1).trim()
-    }
-  }
-  
-  // History navigation
-  navigateHistory(direction: 'up' | 'down'): string | null {
-    if (direction === 'up') {
-      if (this.history.currentIndex < this.history.items.length - 1) {
-        this.history.currentIndex++
-        return this.history.items[this.history.currentIndex]
-      }
-    } else {
-      if (this.history.currentIndex > 0) {
-        this.history.currentIndex--
-        return this.history.items[this.history.currentIndex]
-      }
-      this.history.currentIndex = -1
-      return ''
-    }
-    return null
-  }
-  
-  // ANSI escape sequence helpers
-  static clearScreen(): void {
+// ANSI escape sequence utilities - NO input handling
+export const TerminalANSI = {
+  clearScreen(): void {
     process.stdout.write('\x1b[2J\x1b[H')
-  }
+  },
   
-  static hideCursor(): void {
+  hideCursor(): void {
     process.stdout.write('\x1b[?25l')
-  }
+  },
   
-  static showCursor(): void {
+  showCursor(): void {
     process.stdout.write('\x1b[?25h')
-  }
+  },
   
-  static setColor(color: 'red' | 'green' | 'blue' | 'yellow' | 'cyan'): void {
+  setColor(color: 'red' | 'green' | 'blue' | 'yellow' | 'cyan' | 'magenta'): void {
     const codes = {
       red: '\x1b[31m',
       green: '\x1b[32m',
       blue: '\x1b[34m',
       yellow: '\x1b[33m',
-      cyan: '\x1b[36m'
+      cyan: '\x1b[36m',
+      magenta: '\x1b[35m'
     }
     process.stdout.write(codes[color])
-  }
+  },
   
-  static resetColor(): void {
+  resetColor(): void {
     process.stdout.write('\x1b[0m')
+  },
+  
+  moveCursor(x: number, y: number): void {
+    process.stdout.write(`\x1b[${y};${x}H`)
+  },
+  
+  clearLine(): void {
+    process.stdout.write('\x1b[2K\r')
+  }
+}
+
+// Input history manager - used by App.tsx, NOT a separate input system
+export class InputHistory {
+  private items: string[] = []
+  private currentIndex: number = -1
+  private maxItems: number
+  
+  constructor(maxItems: number = 100) {
+    this.maxItems = maxItems
   }
   
-  // Cleanup
-  cleanup(): void {
-    if (this.config.rawMode && process.stdin.isTTY) {
-      process.stdin.setRawMode(false)
-      process.stdin.pause()
+  add(item: string): void {
+    if (!item.trim() || this.items.includes(item)) return
+    this.items.push(item)
+    if (this.items.length > this.maxItems) {
+      this.items.shift()
     }
-    TerminalManager.showCursor()
+    this.currentIndex = this.items.length // Reset to "after newest"
+  }
+  
+  // Up = older (lower index), Down = newer (higher index)
+  navigate(direction: 'up' | 'down'): string | null {
+    if (direction === 'up') {
+      if (this.currentIndex > 0) {
+        this.currentIndex--
+        return this.items[this.currentIndex] ?? null
+      }
+    } else {
+      if (this.currentIndex < this.items.length - 1) {
+        this.currentIndex++
+        return this.items[this.currentIndex] ?? null
+      }
+      // Reached bottom - return empty string to clear input
+      this.currentIndex = this.items.length
+      return ''
+    }
+    return null
+  }
+  
+  reset(): void {
+    this.currentIndex = this.items.length
   }
 }
 ```
 
-### 2. Command Dispatcher (`src/commands/dispatcher.ts`)
+### 2. Slash Command Parser (`src/utils/slashCommand.ts`)
+
+```typescript
+export interface ParsedSlashCommand {
+  name: string
+  args: string
+}
+
+export function parseSlashCommand(input: string): ParsedSlashCommand | null {
+  const trimmed = input.trim()
+  if (!trimmed.startsWith('/')) return null
+  
+  const withoutSlash = trimmed.slice(1)
+  // Split on whitespace to handle multiple spaces
+  const parts = withoutSlash.split(/\s+/)
+  
+  if (parts.length === 0 || !parts[0]) return null
+  
+  return {
+    name: parts[0]!.toLowerCase(),
+    args: parts.slice(1).join(' ')
+  }
+}
+
+export function isSlashCommand(input: string): boolean {
+  return input.trim().startsWith('/')
+}
+```
+
+### 3. Command Dispatcher (`src/commands/dispatcher.ts`)
 
 Routes parsed commands to handlers and manages execution flow.
 
@@ -375,7 +308,7 @@ export class CommandDispatcher {
     this.context = context
   }
   
-  // Main dispatch method - handles parsed input from TerminalManager
+  // Main dispatch method - handles slash commands from App.tsx
   async dispatch(parsedInput: ParsedInput): Promise<DispatchResult> {
     switch (parsedInput.type) {
       case 'key_event':
@@ -620,6 +553,9 @@ export interface LocalJSXCommand extends CommandBase {
 
 export type Command = PromptCommand | LocalCommand | LocalJSXCommand
 
+// Provider ID type - must be defined before use
+export type ProviderID = 'anthropic' | 'openai' | 'google' | 'deepseek'
+
 // Registry singleton
 class CommandRegistry {
   private commands = new Map<string, Command>()
@@ -631,11 +567,13 @@ class CommandRegistry {
 }
 ```
 
-### 2. Command Context (`src/commands/types.ts`)
+### 4. Command Context (`src/commands/types.ts`)
 
 Shared context passed to all commands.
 
 ```typescript
+import { ProviderID } from '../types/provider.js'
+
 export interface CommandContext {
   // App state
   setMessages: (updater: (prev: Message[]) => Message[]) => void
@@ -672,7 +610,7 @@ export type LocalJSXCommandCall = (
 ) => Promise<React.ReactNode>
 ```
 
-### 3. Config Storage (`src/storage/config.ts`)
+### 5. Config Storage (`src/storage/config.ts`)
 
 File-based configuration storage with secure file permissions.
 
@@ -880,7 +818,7 @@ export async function setProviderBaseUrl(provider: ProviderID, baseUrl: string):
 - Only the owner can read/write the config
 - API keys are stored in plain text within the file, protected by file system permissions
 
-### 4. Slash Command Parser (`src/utils/slashCommand.ts`)
+### 6. Slash Command Parser (`src/utils/slashCommand.ts`)
 
 ```typescript
 export interface ParsedSlashCommand {
@@ -910,7 +848,7 @@ export function isSlashCommand(input: string): boolean {
 }
 ```
 
-### 5. Commands Index (`src/commands/index.ts`)
+### 7. Commands Index (`src/commands/index.ts`)
 
 Central command exports and registration.
 
@@ -950,7 +888,7 @@ export function getAllCommands(): Command[] {
 export { registry }
 ```
 
-### 6. Built-in Commands
+### 8. Built-in Commands
 
 #### `/login` - Local JSX Command
 
@@ -1111,14 +1049,26 @@ export default function model(): LocalJSXCommand {
 }
 ```
 
-### 7. Simplified App.tsx (Rendering Only)
+### 9. App.tsx (Ink-based UI with Command Support)
 
-Pure UI component - no input parsing, only renders state updates from Dispatcher.
+> **Key Architecture Decision**: Use Ink's `useInput` and `TextInput` for all input handling. Do NOT use raw mode or separate input systems. This avoids the TerminalManager/Ink conflict.
 
 ```typescript
-interface AppProps {
-  initialMessage?: string
-}
+import React, { useState, useEffect, useCallback, useRef } from 'react'
+import { Box, Text, useApp, useInput } from 'ink'
+import TextInput from 'ink-text-input'
+import { CommandDispatcher } from '../commands/dispatcher.js'
+import { registry } from '../commands/index.js'
+import { InputHistory } from '../terminal/ansi.js'
+import { parseSlashCommand, isSlashCommand } from '../utils/slashCommand.js'
+import { 
+  hasStoredApiKey, 
+  getDefaultProvider, 
+  saveApiKey,
+  getConfiguredProviders 
+} from '../storage/config.js'
+import type { ProviderID } from '../types/provider.js'
+import type { Command, LocalCommandResult } from '../commands/types.js'
 
 interface Message {
   role: 'user' | 'assistant' | 'tool' | 'system' | 'command'
@@ -1127,7 +1077,6 @@ interface Message {
     tool?: string
     isError?: boolean
     command?: string
-    commandResult?: LocalCommandResult
   }
 }
 
@@ -1136,160 +1085,216 @@ interface CommandState {
   command?: Command
   args?: string
   jsx?: React.ReactNode
+  cancelRef?: { cancelled: boolean }  // For ESC cancellation
 }
 
-interface AppState {
-  messages: Message[]
-  input: string
-  isRunning: boolean
-  error: string | null
-  commandState: CommandState
-  provider: ProviderID | null
-  model: string
-}
-
-const App: React.FC<AppProps> = ({ initialMessage }) => {
-  // React state - purely for rendering
-  const [state, setState] = useState<AppState>({
-    messages: [],
-    input: '',
-    isRunning: false,
-    error: null,
-    commandState: { isActive: false },
-    provider: null,
-    model: 'claude-sonnet-4-20250514'
-  })
+const App: React.FC = () => {
+  // State
+  const [messages, setMessages] = useState<Message[]>([])
+  const [input, setInput] = useState('')
+  const [isRunning, setIsRunning] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [commandState, setCommandState] = useState<CommandState>({ isActive: false })
+  const [provider, setProvider] = useState<ProviderID | null>(null)
+  const [model, setModel] = useState('claude-sonnet-4-20250514')
   
-  // Initialize TerminalManager and Dispatcher on mount
+  const { exit } = useApp()
+  const historyRef = useRef(new InputHistory(100))
+  const dispatcherRef = useRef<CommandDispatcher | null>(null)
+  const cancelRef = useRef<{ cancelled: boolean } | null>(null)
+  
+  // Create dispatcher context
+  const createDispatchContext = useCallback(() => ({
+    setMessages,
+    setCommandState: (state: CommandState) => {
+      // Create cancel ref for new commands
+      if (state.isActive && !state.cancelRef) {
+        state.cancelRef = { cancelled: false }
+        cancelRef.current = state.cancelRef
+      }
+      setCommandState(state)
+    },
+    setInput,
+    clearInput: () => setInput(''),
+    
+    getCurrentProvider: () => provider ?? 'anthropic',
+    setProvider: (p: ProviderID, apiKey: string) => {
+      setProvider(p)
+      // Initialize provider adapter
+    },
+    switchProvider: (p: ProviderID, m?: string) => {
+      setProvider(p)
+      if (m) setModel(m)
+    },
+    hasProvider: () => provider !== null || !!process.env.ANTHROPIC_API_KEY,
+    
+    runAgent: async (message: string) => {
+      if (cancelRef.current?.cancelled) return
+      setIsRunning(true)
+      setError(null)
+      try {
+        // AgentLoop execution...
+      } finally {
+        setIsRunning(false)
+      }
+    },
+    
+    exit
+  }), [provider, exit])
+  
+  // Initialize dispatcher
   useEffect(() => {
-    initializeSystem()
+    dispatcherRef.current = new CommandDispatcher(registry, createDispatchContext())
+    checkInitialSetup()
   }, [])
   
-  async function initializeSystem() {
-    // Create TerminalManager (I/O layer)
-    const terminal = new TerminalManager({
-      rawMode: true,
-      historySize: 100,
-      autoComplete: true
-    })
+  // Check for initial setup on mount
+  async function checkInitialSetup() {
+    const configuredProviders = await getConfiguredProviders()
+    const hasEnvKey = process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY
     
-    // Create Dispatcher context (logic layer callbacks)
-    const dispatchContext: DispatchContext = {
-      setMessages: (updater) => setState(prev => ({ ...prev, messages: updater(prev.messages) })),
-      setCommandState: (cmdState) => setState(prev => ({ ...prev, commandState: cmdState })),
-      setInput: (input) => setState(prev => ({ ...prev, input })),
-      clearInput: () => setState(prev => ({ ...prev, input: '' })),
-      
-      getCurrentProvider: () => state.provider ?? 'anthropic',
-      setProvider: (provider, apiKey) => {
-        setState(prev => ({ ...prev, provider }))
-        // Initialize provider adapter in registry
-      },
-      switchProvider: (provider, model) => {
-        setState(prev => ({ ...prev, provider, model: model ?? prev.model }))
-      },
-      hasProvider: () => state.provider !== null || !!process.env.ANTHROPIC_API_KEY,
-      
-      runAgent: async (message) => {
-        setState(prev => ({ ...prev, isRunning: true, error: null }))
-        await executeAgentLoop(message)
-        setState(prev => ({ ...prev, isRunning: false }))
-      },
-      
-      exit: () => {
-        terminal.cleanup()
-        process.exit(0)
+    if (configuredProviders.length === 0 && !hasEnvKey) {
+      setMessages([{
+        role: 'system',
+        content: 'Welcome to AgentLoop! To get started, authenticate with an AI provider.'
+      }])
+      // Auto-trigger login command
+      await handleSubmit('/login')
+    } else {
+      const defaultProvider = await getDefaultProvider()
+      if (defaultProvider) {
+        setProvider(defaultProvider)
       }
     }
+  }
+  
+  // Handle input submission
+  const handleSubmit = useCallback(async (inputValue?: string) => {
+    const value = (inputValue ?? input).trim()
+    if (!value || isRunning || commandState.isActive) return
     
-    // Create CommandDispatcher (logic layer)
-    const dispatcher = new CommandDispatcher(registry, dispatchContext)
+    // Add to history
+    historyRef.current.add(value)
     
-    // Start input stream from TerminalManager
-    const inputStream = terminal.getInputStream()
+    // Parse input
+    const slashCmd = parseSlashCommand(value)
     
-    // Process input events
-    for await (const parsed of inputStream) {
-      // Route to Dispatcher
-      const result = await dispatcher.dispatch(parsed)
+    if (slashCmd) {
+      // Add user message showing command
+      setMessages(prev => [...prev, {
+        role: 'user',
+        content: value
+      }])
       
-      // Handle errors
-      if (result.error) {
-        setState(prev => ({
-          ...prev,
-          error: result.error,
-          messages: [...prev.messages, {
+      setInput('')
+      
+      // Dispatch command
+      if (dispatcherRef.current) {
+        const result = await dispatcherRef.current.dispatchSlashCommand(
+          slashCmd.name, 
+          slashCmd.args
+        )
+        
+        if (result.error) {
+          setError(result.error)
+          setMessages(prev => [...prev, {
             role: 'system',
-            content: result.error,
+            content: result.error!,
             metadata: { isError: true }
-          }]
-        }))
+          }])
+        }
+        
+        if (result.jsx) {
+          setCommandState({
+            isActive: true,
+            command: result.command,
+            args: slashCmd.args,
+            jsx: result.jsx,
+            cancelRef: { cancelled: false }
+          })
+        }
+      }
+    } else {
+      // Regular message
+      if (!provider && !process.env.ANTHROPIC_API_KEY) {
+        setError('No provider configured. Use /login first.')
+        return
       }
       
-      // Clear error after showing
-      setTimeout(() => setState(prev => ({ ...prev, error: null })), 5000)
-    }
-    
-    // Check for initial setup
-    checkInitialSetup(dispatcher)
-  }
-  
-  async function checkInitialSetup(dispatcher: CommandDispatcher) {
-    const providers: ProviderID[] = ['anthropic', 'openai', 'google', 'deepseek']
-    const hasAnyKey = await Promise.any(
-      providers.map(async p => await hasStoredApiKey(p))
-    ).catch(() => false)
-    
-    if (!hasAnyKey && !process.env.ANTHROPIC_API_KEY && !process.env.OPENAI_API_KEY) {
-      // Show welcome message
-      setState(prev => ({
-        ...prev,
-        messages: [{
-          role: 'system',
-          content: 'Welcome to AgentLoop! To get started, authenticate with an AI provider.'
-        }]
-      }))
+      setMessages(prev => [...prev, {
+        role: 'user',
+        content: value
+      }])
       
-      // Auto-trigger login
-      await dispatcher.dispatch({
-        type: 'slash_command',
-        commandName: 'login',
-        commandArgs: '',
-        content: '/login'
-      })
+      setInput('')
+      setIsRunning(true)
+      
+      try {
+        // Run agent loop...
+      } finally {
+        setIsRunning(false)
+      }
     }
-  }
+  }, [input, isRunning, commandState.isActive, provider])
   
-  async function executeAgentLoop(message: string) {
-    // AgentLoop execution logic
-    // Streaming events are captured and rendered via state updates
-  }
+  // Handle keyboard input
+  useInput((inputKey, key) => {
+    // ESC cancels active command
+    if (key.escape) {
+      if (commandState.isActive) {
+        // Cancel the command
+        if (cancelRef.current) {
+          cancelRef.current.cancelled = true
+        }
+        setCommandState({ isActive: false })
+        setMessages(prev => [...prev, {
+          role: 'system',
+          content: 'Command cancelled.'
+        }])
+        return
+      }
+      // Otherwise exit
+      exit()
+    }
+    
+    // Ctrl+C always exits
+    if (key.ctrl && inputKey === 'c') {
+      exit()
+    }
+  }, { isActive: !isRunning })  // Only handle when not running
   
-  // RENDER - Pure UI, no logic
+  // Clear error after delay
+  useEffect(() => {
+    if (error) {
+      const timer = setTimeout(() => setError(null), 5000)
+      return () => clearTimeout(timer)
+    }
+  }, [error])
+  
   return (
     <Box flexDirection="column" padding={1} height="100%">
-      {/* Header - Provider info */}
+      {/* Header */}
       <Box marginBottom={1}>
         <Text bold color="cyan">AgentLoop CLI</Text>
-        {state.provider && (
+        {provider && (
           <>
             <Text dimColor> | Provider: </Text>
-            <Text color="yellow">{state.provider}</Text>
+            <Text color="yellow">{provider}</Text>
             <Text dimColor> | Model: </Text>
-            <Text color="yellow">{state.model}</Text>
+            <Text color="yellow">{model}</Text>
           </>
         )}
       </Box>
       
       {/* Messages */}
       <Box flexDirection="column" flexGrow={1} marginBottom={1}>
-        {state.messages.length === 0 && (
+        {messages.length === 0 && (
           <Text dimColor>
-            Type your message or use commands like /login, /help, /provider
+            Type your message or use commands: /login, /help, /provider, /model
           </Text>
         )}
         
-        {state.messages.map((msg, i) => (
+        {messages.map((msg, i) => (
           <Box key={i} marginBottom={1} flexDirection="column">
             {msg.role === 'user' && (
               <Box>
@@ -1301,14 +1306,6 @@ const App: React.FC<AppProps> = ({ initialMessage }) => {
               <Box>
                 <Text bold color="blue">Assistant: </Text>
                 <Text>{msg.content}</Text>
-              </Box>
-            )}
-            {msg.role === 'tool' && (
-              <Box marginLeft={2}>
-                <Text dimColor color={msg.metadata?.isError ? 'red' : 'gray'}>
-                  {msg.metadata?.tool ? `▸ ${msg.metadata.tool}: ` : '▸ '}
-                  {msg.content}
-                </Text>
               </Box>
             )}
             {msg.role === 'system' && (
@@ -1327,40 +1324,43 @@ const App: React.FC<AppProps> = ({ initialMessage }) => {
         ))}
       </Box>
       
-      {/* Active command JSX rendering */}
-      {state.commandState.isActive && state.commandState.jsx && (
-        <Box marginBottom={1} borderStyle="round" borderColor="cyan">
-          {state.commandState.jsx}
+      {/* Active command JSX (inline rendering) */}
+      {commandState.isActive && commandState.jsx && (
+        <Box marginBottom={1} borderStyle="round" borderColor="cyan" paddingX={1}>
+          {commandState.jsx}
         </Box>
       )}
       
-      {/* Status indicators */}
-      {state.isRunning && (
+      {/* Status */}
+      {isRunning && (
         <Box marginBottom={1}>
           <Text color="yellow">●</Text>
           <Text dimColor> Thinking...</Text>
         </Box>
       )}
       
-      {state.error && (
+      {error && (
         <Box marginBottom={1}>
-          <Text color="red">Error: {state.error}</Text>
+          <Text color="red">Error: {error}</Text>
         </Box>
       )}
       
-      {/* Input field - handled by Ink's TextInput */}
-      {!state.isRunning && !state.commandState.isActive && (
+      {/* Input - only show when not running and no active command */}
+      {!isRunning && !commandState.isActive && (
         <Box>
           <Text bold color="green">{'>'} </Text>
           <TextInput
-            value={state.input}
-            onChange={(value) => setState(prev => ({ ...prev, input: value })}
-            onSubmit={() => {
-              // Input submission handled by TerminalManager
-              // This just clears visual state
-              setState(prev => ({ ...prev, input: '' }))
-            }}
+            value={input}
+            onChange={setInput}
+            onSubmit={() => handleSubmit()}
           />
+        </Box>
+      )}
+      
+      {/* Hint for canceling */}
+      {commandState.isActive && (
+        <Box>
+          <Text dimColor>Press ESC to cancel</Text>
         </Box>
       )}
     </Box>
@@ -1370,83 +1370,17 @@ const App: React.FC<AppProps> = ({ initialMessage }) => {
 export default App
 ```
 
-**Key Changes from Original Design:**
+**Key Fixes Applied:**
 
-1. **No Input Parsing** - App.tsx no longer parses slash commands
-2. **No Command Execution Logic** - Dispatcher handles all routing
-3. **Pure State Management** - Only updates state for rendering
-4. **TerminalManager Integration** - Input stream managed externally
-5. **Dispatcher Callbacks** - Logic layer controls state updates
-            if (options?.shouldQuery && options?.nextInput) {
-              runAgent(options.nextInput)
-            }
-          },
-          createCommandContext(),
-          args
-        )
-        setCommandState({ isActive: true, command, args, jsx })
-        break
-      }
-      
-      case 'prompt': {
-        // Prompt commands expand to messages sent to the AI
-        const promptBlocks = await command.getPromptForCommand(args, createCommandContext())
-        // Add to messages and trigger AI
-        break
-      }
-    }
-  }
-  
-  // Handle user input submission
-  const handleSubmit = () => {
-    if (!input.trim() || isRunning) return
-    
-    // Check if it's a slash command
-    const slashCommand = parseSlashCommand(input)
-    if (slashCommand) {
-      setMessages(prev => [...prev, {
-        role: 'user',
-        content: input
-      }])
-      setInput('')
-      executeSlashCommand(slashCommand.name, slashCommand.args)
-      return
-    }
-    
-    // Regular message - check if we have a provider
-    if (!hasActiveProvider()) {
-      setMessages(prev => [...prev, {
-        role: 'system',
-        content: 'No AI provider configured. Please run /login first.',
-        metadata: { isError: true }
-      }])
-      return
-    }
-    
-    // Send to agent
-    runAgent(input)
-  }
-  
-  function createCommandContext(): CommandContext {
-    return {
-      setMessages,
-      setInput,
-      clearInput: () => setInput(''),
-      exit,
-      setProvider: (provider, apiKey) => {
-        // Initialize provider adapter
-      },
-      getCurrentProvider: () => getCurrentProvider(),
-      switchProvider: (provider, model) => {
-        switchProvider(provider, model)
-      },
-      onDone: () => {}, // Set during command execution
-    }
-  }
-  
-  // ... rest of render with commandState.jsx rendering
-}
-```
+1. **TerminalManager Conflict (Problem 1)**: Removed raw mode input handling. All input goes through Ink's `useInput` and `TextInput`.
+
+2. **React Anti-pattern (Problem 5)**: No `for await` loops in useEffect. All async operations are callback-based with proper cleanup.
+
+3. **ESC Cancel Mechanism (Problem 6)**: Added `cancelRef` to track cancellation state. ESC key cancels active command and clears state.
+
+4. **checkInitialSetup Empty Array (Problem 9)**: Changed from `Promise.any()` to `getConfiguredProviders()` which returns an array (empty if none).
+
+5. **Command State Cleanup**: When command completes or is cancelled, `setCommandState({ isActive: false })` properly clears the state.
 
 ## Data Flow
 
@@ -1471,11 +1405,11 @@ App.tsx renders LoginWizard inline in the conversation
     ↓
 User enters API key, clicks submit
     ↓
-LoginWizard validates, saves to keyring
+LoginWizard validates, saves to config file
     ↓
-onDone('✓ Authenticated', { shouldQuery: false })
+    onDone('✓ Authenticated', { shouldQuery: false })
     ↓
-CommandState cleared, success message added to chat
+    CommandState cleared, success message added to chat
 ```
 
 ### 2. User Types Regular Message (No API Key)
@@ -1487,9 +1421,9 @@ App.tsx handleSubmit()
     ↓
 isSlashCommand() → false
     ↓
-hasActiveProvider() → false
+hasProvider() → false
     ↓
-Show error: "No AI provider configured. Please run /login first."
+Show error: "No provider configured. Use /login first."
 ```
 
 ### 3. First Launch (No Credentials)
@@ -1499,25 +1433,39 @@ App mounts
     ↓
 checkInitialSetup()
     ↓
-hasStoredApiKey() → false for all providers
+getConfiguredProviders() → [] (empty array)
     ↓
 No env vars set
     ↓
 Add welcome system message
     ↓
-Auto-trigger executeSlashCommand('login', '')
+Auto-trigger handleSubmit('/login')
     ↓
 LoginWizard renders inline
+```
+
+### 4. User Cancels Command with ESC
+
+```
+User presses ESC
+    ↓
+useInput handler catches key.escape
+    ↓
+Check commandState.isActive → true
+    ↓
+Set cancelRef.current.cancelled = true
+    ↓
+setCommandState({ isActive: false })
+    ↓
+Command UI removed, "Command cancelled" message shown
 ```
 
 ## File Structure
 
 ```
 src/
-├── terminal/                    # I/O Layer
-│   ├── manager.ts              # TerminalManager class
-│   ├── types.ts                # Terminal types (ParsedInput, etc.)
-│   └── ansi.ts                 # ANSI escape sequence utilities
+├── terminal/                    # I/O Layer (utilities only, no input handling)
+│   └── ansi.ts                 # ANSI escape sequences & InputHistory class
 ├── commands/                    # Logic Layer - Commands
 │   ├── index.ts                # Command initialization, exports
 │   ├── registry.ts             # CommandRegistry class
@@ -1541,20 +1489,18 @@ src/
 │   └── model/
 │       ├── index.ts
 │       └── model.tsx
-├── agent/                       # Logic Layer - Agent Management
-│   ├── manager.ts              # AgentManager class
-│   └── context.ts              # Agent context builder
 ├── storage/                     # Storage Layer
 │   ├── config.ts               # Config file management (API keys, settings)
-│   └── history.ts              # Input history
+│   └── history.ts              # Input history persistence
 ├── utils/                       # Shared Utilities
+│   ├── slashCommand.ts         # Slash command parser
 │   ├── validation.ts           # API key validation
 │   └── logger.ts               # Logging utilities
+├── types/                       # Type Definitions
+│   ├── provider.ts             # ProviderID type
+│   └── message.ts              # Message types
 └── components/                  # Application Layer - UI
-    ├── App.tsx                 # Main app (rendering only)
-    ├── MessageList.tsx         # Message display component
-    ├── InputField.tsx          # Input field component
-    └── Header.tsx              # Header component
+    └── App.tsx                 # Main app (Ink-based, uses useInput)
 ```
 
 ## Security Considerations
