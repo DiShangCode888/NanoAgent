@@ -1242,6 +1242,9 @@ function LoginWizard({ onDone, context, initialProvider }: LoginWizardProps) {
 
 ```typescript
 // src/commands/logout/index.ts
+import { deleteApiKey } from '../../storage/config.js'
+import type { LocalCommand } from '../types.js'
+
 export default function logout(): LocalCommand {
   return {
     type: 'local',
