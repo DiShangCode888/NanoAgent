@@ -933,7 +933,184 @@ export async function setProviderBaseUrl(provider: ProviderID, baseUrl: string):
 - Only the owner can read/write the config
 - API keys are stored in plain text within the file, protected by file system permissions
 
-### 8. Commands Index (`src/commands/index.ts`)
+### 8. Session Storage (`src/storage/session.ts`)
+
+Persists conversation history and supports session resumption.
+
+```typescript
+import { readFile, writeFile, mkdir, readdir, unlink } from 'fs/promises'
+import { existsSync } from 'fs'
+import { join } from 'path'
+import { homedir } from 'os'
+import type { Message } from '../types/message.js'
+import type { ProviderID } from '../types/provider.js'
+
+const SESSIONS_DIR = '.agentloop/sessions'
+
+export interface SessionMeta {
+  id: string
+  title: string
+  provider: ProviderID
+  model: string
+  createdAt: string
+  updatedAt: string
+  messageCount: number
+}
+
+export interface Session extends SessionMeta {
+  messages: Message[]
+}
+
+// Get sessions directory path
+function getSessionsDir(): string {
+  return join(homedir(), SESSIONS_DIR)
+}
+
+// Ensure sessions directory exists
+async function ensureSessionsDir(): Promise<void> {
+  const dir = getSessionsDir()
+  if (!existsSync(dir)) {
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+  }
+}
+
+// Generate session ID (timestamp-based)
+export function generateSessionId(): string {
+  return new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+}
+
+// Save session to file
+export async function saveSession(session: Session): Promise<void> {
+  await ensureSessionsDir()
+  const filePath = join(getSessionsDir(), `${session.id}.json`)
+  await writeFile(filePath, JSON.stringify(session, null, 2), { mode: 0o600 })
+}
+
+// Load session from file
+export async function loadSession(sessionId: string): Promise<Session | null> {
+  const filePath = join(getSessionsDir(), `${sessionId}.json`)
+  if (!existsSync(filePath)) return null
+  
+  const content = await readFile(filePath, 'utf-8')
+  return JSON.parse(content) as Session
+}
+
+// Delete session
+export async function deleteSession(sessionId: string): Promise<void> {
+  const filePath = join(getSessionsDir(), `${sessionId}.json`)
+  if (existsSync(filePath)) {
+    await unlink(filePath)
+  }
+}
+
+// List all sessions (metadata only, no messages)
+export async function listSessions(): Promise<SessionMeta[]> {
+  await ensureSessionsDir()
+  const dir = getSessionsDir()
+  const files = await readdir(dir)
+  
+  const sessions: SessionMeta[] = []
+  for (const file of files) {
+    if (!file.endsWith('.json')) continue
+    try {
+      const content = await readFile(join(dir, file), 'utf-8')
+      const session = JSON.parse(content) as Session
+      sessions.push({
+        id: session.id,
+        title: session.title,
+        provider: session.provider,
+        model: session.model,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        messageCount: session.messages.length
+      })
+    } catch {
+      // Skip corrupted files
+    }
+  }
+  
+  // Sort by updatedAt descending (most recent first)
+  return sessions.sort((a, b) => 
+    new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  )
+}
+
+// Create new session
+export async function createSession(
+  provider: ProviderID,
+  model: string,
+  title?: string
+): Promise<Session> {
+  const now = new Date().toISOString()
+  const id = generateSessionId()
+  
+  return {
+    id,
+    title: title || `Session ${id.slice(0, 10)}`,
+    provider,
+    model,
+    createdAt: now,
+    updatedAt: now,
+    messageCount: 0,
+    messages: []
+  }
+}
+
+// Update session with new message
+export async function appendMessage(
+  sessionId: string,
+  message: Message
+): Promise<void> {
+  const session = await loadSession(sessionId)
+  if (!session) return
+  
+  session.messages.push(message)
+  session.messageCount = session.messages.length
+  session.updatedAt = new Date().toISOString()
+  
+  // Auto-generate title from first user message
+  if (!session.title && message.role === 'user') {
+    session.title = message.content.slice(0, 50) + (message.content.length > 50 ? '...' : '')
+  }
+  
+  await saveSession(session)
+}
+
+// Get most recent session
+export async function getMostRecentSession(): Promise<Session | null> {
+  const sessions = await listSessions()
+  if (sessions.length === 0) return null
+  return loadSession(sessions[0]!.id)
+}
+```
+
+**Session File Structure:**
+
+```
+~/.agentloop/sessions/
+├── 2026-04-05T12-30-45.json
+├── 2026-04-05T15-22-10.json
+└── 2026-04-05T18-45-33.json
+```
+
+Each session file contains:
+```json
+{
+  "id": "2026-04-05T12-30-45",
+  "title": "Help me write a script...",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-20250514",
+  "createdAt": "2026-04-05T12:30:45.000Z",
+  "updatedAt": "2026-04-05T12:35:22.000Z",
+  "messageCount": 8,
+  "messages": [
+    { "role": "user", "content": "..." },
+    { "role": "assistant", "content": "..." }
+  ]
+}
+```
+
+### 10. Commands Index (`src/commands/index.ts`)
 
 Central command exports and registration.
 
@@ -950,6 +1127,9 @@ import clear from './clear/index.js'
 import exit from './exit/index.js'
 import provider from './provider/index.js'
 import model from './model/index.js'
+import resume from './resume/index.js'
+import history from './history/index.js'
+import newSession from './new/index.js'
 
 // Register all commands with the singleton registry
 export function initializeCommands(): void {
@@ -960,6 +1140,9 @@ export function initializeCommands(): void {
   registry.register(exit())
   registry.register(provider())
   registry.register(model())
+  registry.register(resume())
+  registry.register(history())
+  registry.register(newSession())
 }
 
 // Re-export registry and types
@@ -967,7 +1150,7 @@ export { registry }
 export { getCommand, getAllCommands } from './registry.js'
 ```
 
-### 9. Built-in Commands
+### 11. Built-in Commands
 
 #### `/login` - Local JSX Command
 
@@ -1144,7 +1327,116 @@ export default function model(): LocalJSXCommand {
 }
 ```
 
-### 10. App.tsx (Ink-based UI with Command Support)
+#### `/resume` - Local JSX Command
+
+Resume a previous conversation session.
+
+```typescript
+// src/commands/resume/index.ts
+export default function resume(): LocalJSXCommand {
+  return {
+    type: 'local-jsx',
+    name: 'resume',
+    description: 'Resume a previous conversation',
+    load: () => import('./resume.js'),
+  }
+}
+
+// src/commands/resume/resume.tsx
+import React, { useState, useEffect } from 'react'
+import { Box, Text } from 'ink'
+import { listSessions, loadSession } from '../../storage/session.js'
+import type { SessionMeta, Session } from '../../storage/session.js'
+import type { LocalJSXCommandOnDone, CommandContext } from '../types.js'
+
+interface ResumeWizardProps {
+  onDone: LocalJSXCommandOnDone
+  context: CommandContext
+  sessionId?: string
+}
+
+export async function call(
+  onDone: LocalJSXCommandOnDone,
+  context: CommandContext,
+  args: string
+): Promise<React.ReactNode> {
+  return <ResumeWizard onDone={onDone} context={context} sessionId={args} />
+}
+
+function ResumeWizard({ onDone, context, sessionId }: ResumeWizardProps) {
+  const [sessions, setSessions] = useState<SessionMeta[]>([])
+  const [selectedSession, setSelectedSession] = useState<Session | null>(null)
+  const [loading, setLoading] = useState(true)
+  
+  useEffect(() => {
+    loadSessions()
+  }, [])
+  
+  async function loadSessions() {
+    const list = await listSessions()
+    setSessions(list)
+    setLoading(false)
+    
+    // If sessionId provided, load directly
+    if (sessionId) {
+      const session = await loadSession(sessionId)
+      if (session) {
+        handleResume(session)
+      }
+    }
+  }
+  
+  async function handleResume(session: Session) {
+    // Restore messages to context
+    context.setMessages(() => session.messages)
+    context.switchProvider(session.provider, session.model)
+    onDone(`Resumed session: ${session.title}`, { shouldQuery: false })
+  }
+  
+  if (loading) {
+    return <Text dimColor>Loading sessions...</Text>
+  }
+  
+  // Render session list...
+}
+```
+
+#### `/history` - Local JSX Command
+
+View and manage conversation history.
+
+```typescript
+// src/commands/history/index.ts
+export default function history(): LocalJSXCommand {
+  return {
+    type: 'local-jsx',
+    name: 'history',
+    description: 'View conversation history',
+    load: () => import('./history.js'),
+  }
+}
+```
+
+#### `/new` - Local Command
+
+Start a new conversation session.
+
+```typescript
+// src/commands/new/index.ts
+export default function newSession(): LocalCommand {
+  return {
+    type: 'local',
+    name: 'new',
+    description: 'Start a new conversation',
+    call: async (args, context) => {
+      context.setMessages(() => [])
+      return { type: 'text', value: 'Started new conversation.' }
+    }
+  }
+}
+```
+
+### 12. App.tsx (Ink-based UI with Command Support)
 
 > **Key Architecture Decision**: Use Ink's `useInput` and `TextInput` for all input handling. Do NOT use raw mode or separate input systems. This avoids the TerminalManager/Ink conflict.
 
@@ -1590,11 +1882,21 @@ src/
 │   ├── provider/
 │   │   ├── index.ts
 │   │   └── provider.tsx
-│   └── model/
-│       ├── index.ts
-│       └── model.tsx
+│   ├── model/
+│   │   ├── index.ts
+│   │   └── model.tsx
+│   ├── resume/
+│   │   ├── index.ts
+│   │   └── resume.tsx
+│   ├── history/
+│   │   ├── index.ts
+│   │   └── history.tsx
+│   └── new/
+│       └── index.ts
 ├── storage/                     # Storage Layer
-│   └── config.ts               # Config file management (API keys, settings)
+│   ├── config.ts               # Config file management (API keys, settings)
+│   └── session.ts              # Session/conversation persistence
+│   └── session.ts              # Session/conversation persistence
 ├── utils/                       # Shared Utilities
 │   ├── slashCommand.ts         # Slash command parser
 │   ├── validation.ts           # API key validation
