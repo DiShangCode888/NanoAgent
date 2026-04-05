@@ -2023,6 +2023,475 @@ src/
 }
 ```
 
+---
+
+## Core UI Components
+
+### 1. Message Rendering System
+
+#### Message Types (`src/types/message.ts`)
+
+```typescript
+export type MessageRole = 'user' | 'assistant' | 'system' | 'tool'
+
+// Content block types from Anthropic SDK
+export type TextBlock = { type: 'text'; text: string }
+export type ThinkingBlock = { type: 'thinking'; thinking: string }
+export type ToolUseBlock = { 
+  type: 'tool_use'
+  id: string
+  name: string
+  input: Record<string, unknown>
+}
+export type ToolResultBlock = {
+  type: 'tool_result'
+  tool_use_id: string
+  content: string
+  is_error?: boolean
+}
+
+export type ContentBlock = TextBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock
+
+// Message types
+export interface UserMessage {
+  role: 'user'
+  content: string | ContentBlock[]
+  timestamp?: string
+}
+
+export interface AssistantMessage {
+  role: 'assistant'
+  content: ContentBlock[]
+  timestamp?: string
+  model?: string
+  stopReason?: 'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use'
+}
+
+export interface SystemMessage {
+  role: 'system'
+  content: string
+  timestamp?: string
+  isError?: boolean
+}
+
+export interface ToolMessage {
+  role: 'tool'
+  toolUseId: string
+  toolName: string
+  content: string
+  isError?: boolean
+  timestamp?: string
+}
+
+export type Message = UserMessage | AssistantMessage | SystemMessage | ToolMessage
+```
+
+#### Message Component (`src/components/Message.tsx`)
+
+```typescript
+import React from 'react'
+import { Box, Text } from 'ink'
+import type { Message } from '../types/message.js'
+import { UserMessage } from './messages/UserMessage.js'
+import { AssistantMessage } from './messages/AssistantMessage.js'
+import { SystemMessage } from './messages/SystemMessage.js'
+import { ToolMessage } from './messages/ToolMessage.js'
+
+interface MessageProps {
+  message: Message
+  verbose?: boolean
+}
+
+export function Message({ message, verbose = false }: MessageProps) {
+  switch (message.role) {
+    case 'user':
+      return <UserMessage message={message} />
+    case 'assistant':
+      return <AssistantMessage message={message} verbose={verbose} />
+    case 'system':
+      return <SystemMessage message={message} />
+    case 'tool':
+      return <ToolMessage message={message} />
+    default:
+      return null
+  }
+}
+```
+
+#### AssistantMessage (`src/components/messages/AssistantMessage.tsx`)
+
+```typescript
+import React, { useState } from 'react'
+import { Box, Text } from 'ink'
+import type { AssistantMessage as AssistantMessageType, ContentBlock } from '../../types/message.js'
+import { TextBlock } from './blocks/TextBlock.js'
+import { ThinkingBlock } from './blocks/ThinkingBlock.js'
+import { ToolUseBlock } from './blocks/ToolUseBlock.js'
+
+interface Props {
+  message: AssistantMessageType
+  verbose?: boolean
+}
+
+export function AssistantMessage({ message, verbose = false }: Props) {
+  const [expandedThinking, setExpandedThinking] = useState(false)
+  
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      <Box>
+        <Text bold color="blue">Assistant</Text>
+        {message.model && <Text dimColor> ({message.model})</Text>}
+      </Box>
+      
+      <Box flexDirection="column" marginLeft={2}>
+        {Array.isArray(message.content) ? (
+          message.content.map((block, index) => (
+            <ContentBlockRenderer 
+              key={index}
+              block={block}
+              verbose={verbose}
+              expandedThinking={expandedThinking}
+              onToggleThinking={() => setExpandedThinking(!expandedThinking)}
+            />
+          ))
+        ) : (
+          <Text>{message.content}</Text>
+        )}
+      </Box>
+    </Box>
+  )
+}
+
+function ContentBlockRenderer({ 
+  block, 
+  verbose, 
+  expandedThinking, 
+  onToggleThinking 
+}: { 
+  block: ContentBlock
+  verbose: boolean
+  expandedThinking: boolean
+  onToggleThinking: () => void
+}) {
+  switch (block.type) {
+    case 'text':
+      return <TextBlock block={block} />
+    case 'thinking':
+      return <ThinkingBlock block={block} expanded={expandedThinking} onToggle={onToggleThinking} />
+    case 'tool_use':
+      return <ToolUseBlock block={block} verbose={verbose} />
+    case 'tool_result':
+      return null // Handled separately
+    default:
+      return null
+  }
+}
+```
+
+#### ThinkingBlock (`src/components/messages/blocks/ThinkingBlock.tsx`)
+
+```typescript
+import React from 'react'
+import { Box, Text } from 'ink'
+import type { ThinkingBlock as ThinkingBlockType } from '../../../types/message.js'
+
+interface Props {
+  block: ThinkingBlockType
+  expanded: boolean
+  onToggle: () => void
+}
+
+export function ThinkingBlock({ block, expanded, onToggle }: Props) {
+  const preview = block.thinking.slice(0, 100)
+  const hasMore = block.thinking.length > 100
+  
+  if (!expanded) {
+    return (
+      <Box marginLeft={1} marginBottom={1}>
+        <Text dimColor color="gray">
+          💭 {preview}{hasMore ? '...' : ''}
+          {hasMore && <Text color="cyan"> [Click to expand]</Text>}
+        </Text>
+      </Box>
+    )
+  }
+  
+  return (
+    <Box flexDirection="column" marginLeft={1} marginBottom={1}>
+      <Box>
+        <Text dimColor color="gray">💭 Thinking:</Text>
+        <Text dimColor color="cyan" onPress={onToggle}> [collapse]</Text>
+      </Box>
+      <Box marginLeft={2}>
+        <Text dimColor color="gray">{block.thinking}</Text>
+      </Box>
+    </Box>
+  )
+}
+```
+
+#### ToolUseBlock (`src/components/messages/blocks/ToolUseBlock.tsx`)
+
+```typescript
+import React, { useState } from 'react'
+import { Box, Text } from 'ink'
+import type { ToolUseBlock as ToolUseBlockType } from '../../../types/message.js'
+
+interface Props {
+  block: ToolUseBlockType
+  verbose: boolean
+}
+
+export function ToolUseBlock({ block, verbose }: Props) {
+  const [expanded, setExpanded] = useState(verbose)
+  
+  // Format input for display
+  const inputStr = JSON.stringify(block.input, null, 2)
+  const inputPreview = inputStr.slice(0, 200)
+  const hasMore = inputStr.length > 200
+  
+  // Tool name color mapping
+  const toolColors: Record<string, string> = {
+    file_read: 'green',
+    file_write: 'yellow',
+    bash: 'magenta',
+    glob: 'cyan',
+    grep: 'blue',
+  }
+  
+  const color = toolColors[block.name] || 'white'
+  
+  return (
+    <Box flexDirection="column" marginLeft={1} marginBottom={1}>
+      <Box>
+        <Text color={color} bold>▸ {block.name}</Text>
+        {!expanded && <Text dimColor> {inputPreview}{hasMore ? '...' : ''}</Text>}
+        {hasMore && (
+          <Text dimColor color="cyan" onPress={() => setExpanded(!expanded)}>
+            {expanded ? ' [less]' : ' [more]'}
+          </Text>
+        )}
+      </Box>
+      
+      {expanded && (
+        <Box marginLeft={2} marginTop={1}>
+          <Text dimColor>{inputStr}</Text>
+        </Box>
+      )}
+    </Box>
+  )
+}
+```
+
+### 2. Status Line (`src/components/StatusLine.tsx`)
+
+Displays model, token usage, cost, and context window information.
+
+```typescript
+import React from 'react'
+import { Box, Text } from 'ink'
+import type { ProviderID } from '../types/provider.js'
+
+interface StatusLineProps {
+  provider: ProviderID
+  model: string
+  tokens: {
+    input: number
+    output: number
+    total: number
+    limit: number
+  }
+  cost: {
+    total: number
+    session: number
+  }
+  isRunning: boolean
+}
+
+export function StatusLine({ provider, model, tokens, cost, isRunning }: StatusLineProps) {
+  const contextPercent = Math.round((tokens.total / tokens.limit) * 100)
+  const contextColor = contextPercent > 90 ? 'red' : contextPercent > 70 ? 'yellow' : 'green'
+  
+  return (
+    <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1}>
+      {/* Top row: Model and status */}
+      <Box justifyContent="space-between">
+        <Box>
+          <Text bold color="cyan">{provider}</Text>
+          <Text dimColor> | </Text>
+          <Text>{model}</Text>
+        </Box>
+        <Box>
+          {isRunning && (
+            <>
+              <Text color="yellow">● </Text>
+              <Text dimColor>Thinking...</Text>
+            </>
+          )}
+        </Box>
+      </Box>
+      
+      {/* Bottom row: Usage stats */}
+      <Box justifyContent="space-between">
+        <Box>
+          <Text dimColor>Tokens: </Text>
+          <Text>{tokens.input.toLocaleString()} in</Text>
+          <Text dimColor> / </Text>
+          <Text>{tokens.output.toLocaleString()} out</Text>
+        </Box>
+        
+        <Box>
+          <Text dimColor>Context: </Text>
+          <Text color={contextColor}>{contextPercent}%</Text>
+          <Text dimColor> used</Text>
+        </Box>
+        
+        {cost.session > 0 && (
+          <Box>
+            <Text dimColor>Cost: </Text>
+            <Text color="green">${cost.session.toFixed(4)}</Text>
+          </Box>
+        )}
+      </Box>
+      
+      {/* Context bar */}
+      <Box marginTop={1}>
+        <Text dimColor>[</Text>
+        <Box width={50}>
+          <Text color={contextColor} bold>
+            {'█'.repeat(Math.floor(contextPercent / 2))}
+          </Text>
+          <Text dimColor>{'░'.repeat(50 - Math.floor(contextPercent / 2))}</Text>
+        </Box>
+        <Text dimColor>]</Text>
+      </Box>
+    </Box>
+  )
+}
+```
+
+### 3. Tool Execution Display
+
+#### ToolMessage (`src/components/messages/ToolMessage.tsx`)
+
+```typescript
+import React from 'react'
+import { Box, Text } from 'ink'
+import type { ToolMessage as ToolMessageType } from '../../types/message.js'
+
+interface Props {
+  message: ToolMessageType
+}
+
+export function ToolMessage({ message }: Props) {
+  const isError = message.isError
+  const color = isError ? 'red' : 'green'
+  const icon = isError ? '✗' : '✓'
+  
+  // Truncate long output
+  const maxLength = 500
+  const content = message.content.length > maxLength
+    ? message.content.slice(0, maxLength) + '\n... (truncated)'
+    : message.content
+  
+  return (
+    <Box flexDirection="column" marginLeft={4} marginBottom={1}>
+      <Box>
+        <Text color={color} bold>{icon} {message.toolName}</Text>
+        <Text dimColor> result</Text>
+      </Box>
+      
+      <Box marginLeft={2}>
+        <Text dimColor color={isError ? 'red' : 'white'}>
+          {content}
+        </Text>
+      </Box>
+    </Box>
+  )
+}
+```
+
+#### Tool Progress Indicator (`src/components/ToolProgress.tsx`)
+
+Shows real-time tool execution status.
+
+```typescript
+import React from 'react'
+import { Box, Text } from 'ink'
+
+interface ToolProgressProps {
+  toolName: string
+  status: 'pending' | 'running' | 'done' | 'error'
+  duration?: number
+}
+
+export function ToolProgress({ toolName, status, duration }: ToolProgressProps) {
+  const statusConfig = {
+    pending: { icon: '○', color: 'gray' },
+    running: { icon: '◉', color: 'yellow' },
+    done: { icon: '●', color: 'green' },
+    error: { icon: '●', color: 'red' },
+  }
+  
+  const { icon, color } = statusConfig[status]
+  
+  return (
+    <Box>
+      <Text color={color}>{icon}</Text>
+      <Text> {toolName}</Text>
+      {duration && <Text dimColor> ({duration}ms)</Text>}
+    </Box>
+  )
+}
+```
+
+### 4. File Structure Update
+
+```
+src/
+├── components/
+│   ├── App.tsx                    # Main app
+│   ├── StatusLine.tsx             # Status bar
+│   ├── ToolProgress.tsx           # Tool execution indicator
+│   ├── Message.tsx                # Message router
+│   ├── messages/
+│   │   ├── UserMessage.tsx        # User message display
+│   │   ├── AssistantMessage.tsx   # Assistant message with blocks
+│   │   ├── SystemMessage.tsx      # System/error messages
+│   │   ├── ToolMessage.tsx        # Tool result display
+│   │   └── blocks/
+│   │       ├── TextBlock.tsx      # Text content
+│   │       ├── ThinkingBlock.tsx  # Thinking/reasoning
+│   │       └── ToolUseBlock.tsx   # Tool invocation
+│   └── index.ts                   # Exports
+├── types/
+│   ├── message.ts                 # Message types (expanded)
+│   ├── provider.ts
+│   └── tool.ts
+```
+
+### 5. Key Features
+
+**Message Rendering:**
+- Supports all content block types (text, thinking, tool_use, tool_result)
+- Collapsible thinking blocks
+- Expandable tool inputs
+- Color-coded tool names
+- Error highlighting
+
+**Status Line:**
+- Model and provider display
+- Token usage (input/output/total)
+- Context window percentage with visual bar
+- Session cost tracking
+- Running indicator
+
+**Tool Execution:**
+- Progress indicators (pending/running/done/error)
+- Result truncation for long outputs
+- Error differentiation
+- Duration tracking
+
 ## Error Handling
 
 1. **Config file corrupted**: Show error, offer to reset config
