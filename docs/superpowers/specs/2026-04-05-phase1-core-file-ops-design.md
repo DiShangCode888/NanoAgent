@@ -12,6 +12,18 @@
 
 ---
 
+## Tool Names (from Claude Code constants.ts)
+
+| Tool | Name | Source |
+|------|------|--------|
+| FileEditTool | `Edit` | `FILE_EDIT_TOOL_NAME = 'Edit'` |
+| GlobTool | `Glob` | `GLOB_TOOL_NAME = 'Glob'` |
+| GrepTool | `Grep` | `GREP_TOOL_NAME = 'Grep'` |
+
+**Critical**: Use exact names from constants.ts, otherwise model tool calls will fail.
+
+---
+
 ## Tool Interface
 
 AgentLoop's simplified interface:
@@ -66,6 +78,8 @@ interface ToolResult {
 | **preserveQuoteStyle** | `utils.ts:104-136` | Keep file's typography style |
 | **Desanitization** | `utils.ts:531-550` | Handle `<fnr>`→`<function_results>` etc. |
 | **getPatchForEdit** | `utils.ts:234-350` | Generate diff patch |
+| **Diff timeout** | `diff.ts:9` | DIFF_TIMEOUT_MS = 5000 (5s) |
+| **Tab to spaces** | `file.ts:135-140` | convertLeadingTabsToSpaces for diff display |
 | **Line endings** | `fileRead.ts:51-66` | Detect CRLF/LF, preserve on write |
 | **Encoding detection** | `fileRead.ts:20-49` | Detect utf8/utf16le |
 | **File size limit** | `FileEditTool.ts:84` | MAX_EDIT_FILE_SIZE = 1GiB |
@@ -113,27 +127,28 @@ class ReadFileState {
 
 Validation: Check `readFileState.has(file_path)` before allowing edit.
 
-### Atomic Write (Keep from Claude Code)
+### File Writing (from Claude Code)
 
-Claude Code's `writeTextContent` already handles atomic write:
+Claude Code's `writeTextContent` handles line ending conversion:
 
 ```typescript
-// From utils/file.ts - keep this implementation
+// From utils/file.ts:82-96
 export function writeTextContent(
   filePath: string,
   content: string,
-  encoding: BufferEncoding = 'utf8',
-  lineEndings: LineEndingType = 'LF'
+  encoding: BufferEncoding,
+  endings: LineEndingType,  // Preserve original line endings
 ): void {
-  // Convert line endings back if needed
-  const finalContent = lineEndings === 'CRLF' 
-    ? content.replaceAll('\n', '\r\n') 
-    : content
-  
-  // Atomic write with temp file + rename
-  // ... (copy exact implementation)
+  let toWrite = content
+  if (endings === 'CRLF') {
+    toWrite = content.replaceAll('\r\n', '\n').split('\n').join('\r\n')
+  }
+  // Claude Code uses deprecated sync write (NOT atomic)
+  writeFileSyncAndFlush_DEPRECATED(filePath, toWrite, { encoding })
 }
 ```
+
+**Note**: Claude Code uses `writeFileSyncAndFlush_DEPRECATED` which is NOT atomic. AgentLoop may improve this with atomic write (temp file + rename) for safety, but this deviates from exact Claude Code behavior.
 
 ### Error Codes (from FileEditTool.ts)
 
@@ -283,10 +298,16 @@ const VCS_DIRECTORIES_TO_EXCLUDE = [
 | `files_with_matches` | `-l` | List of file paths |
 | `count` | `-c` | `path:match_count` |
 
+**Note**: `-n` (line numbers) only applies when `output_mode: "content"`
+
 ### Default head_limit
 
 - 250 (prevents context bloat)
 - Pass `head_limit: 0` for unlimited
+
+### Max Columns
+
+- `--max-columns 500` - Prevent base64/minified content from cluttering output
 
 ### Features to Strip
 
@@ -443,7 +464,7 @@ agentloop/src/
 | Notebook rejection | ✅ | - |
 | Similar file suggestion | ✅ | - |
 | Empty string validation | ✅ | - |
-| Atomic write | ✅ | - |
+| writeFile + line endings | ✅ | - |
 | readFileState check | ✅ (simplified) | - |
 | Permission checks | - | ✅ |
 | LSP notifications | - | ✅ |
@@ -520,6 +541,7 @@ agentloop/src/
 
 ## Success Criteria
 
+- Tool names match Claude Code: `Edit`, `Glob`, `Grep`
 - FileEditTool handles all validation cases (10 error codes)
 - FileEditTool preserves line endings and encoding
 - FileEditTool rejects concurrent modifications
