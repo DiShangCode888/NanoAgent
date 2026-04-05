@@ -85,6 +85,7 @@ interface ToolResult {
 | **File size limit** | `FileEditTool.ts:84` | MAX_EDIT_FILE_SIZE = 1GiB |
 | **UNC path security** | `FileEditTool.ts:176-181` | Skip fs ops for `\\` paths (Windows NTLM leak) |
 | **Timestamp check** | `FileEditTool.ts:289-310` | Detect concurrent modification |
+| **Timestamp check** | `FileEditTool.ts:289-310` | Detect concurrent modification (Windows fallback: compare content if mtime changed) |
 | **Notebook rejection** | `FileEditTool.ts:266-273` | Reject `.ipynb` edits |
 | **Similar file suggestion** | `FileEditTool.ts:230-238` | Suggest similar filename on ENOENT |
 | **Empty string validation** | `FileEditTool.ts:224-264` | Handle new file vs edit case |
@@ -109,10 +110,20 @@ Claude Code requires reading file before edit. Keep simplified version:
 ```typescript
 // In ToolExecutor context
 class ReadFileState {
-  private state = new Map<string, { timestamp: number; content: string }>()
+  private state = new Map<string, { 
+    timestamp: number
+    content: string
+    offset?: number      // For partial reads
+    limit?: number       // For partial reads
+  }>()
   
-  set(path: string, content: string) {
-    this.state.set(path, { timestamp: Date.now(), content })
+  set(path: string, content: string, offset?: number, limit?: number) {
+    this.state.set(path, { 
+      timestamp: Date.now(), 
+      content,
+      offset,
+      limit
+    })
   }
   
   get(path: string) {
@@ -125,7 +136,24 @@ class ReadFileState {
 }
 ```
 
-Validation: Check `readFileState.has(file_path)` before allowing edit.
+**Validation**: Check `readFileState.has(file_path)` and `!isPartialView` before allowing edit.
+
+**Partial read**: If file was read with offset/limit, it's a partial view and cannot be edited. Must read full file first.
+
+### Timestamp Check (Windows Fallback)
+
+On Windows, file modification timestamps can change without content changes (cloud sync, antivirus). For full file reads, compare content as fallback to avoid false positives.
+
+```typescript
+if (lastWriteTime > readTimestamp.timestamp) {
+  const isFullRead = !readTimestamp.offset && !readTimestamp.limit
+  if (isFullRead && fileContent === readTimestamp.content) {
+    // Content unchanged, safe to proceed (Windows cloud sync/antivirus false positive)
+  } else {
+    return { result: false, message: 'File has been modified since read...' }
+  }
+}
+```
 
 ### File Writing (from Claude Code)
 
@@ -152,19 +180,23 @@ export function writeTextContent(
 
 ### Error Codes (from FileEditTool.ts)
 
-| errorCode | Message |
-|-----------|---------|
-| 0 | Team memory secrets error |
-| 1 | old_string == new_string |
-| 2 | File in denied directory |
-| 3 | File exists with empty old_string |
-| 4 | File does not exist |
-| 5 | .ipynb file, use NotebookEditTool |
-| 6 | File not read before edit |
-| 7 | File modified since read |
-| 8 | String not found |
-| 9 | Multiple matches without replace_all |
-| 10 | File too large (>1GiB) |
+| errorCode | Message | AgentLoop Notes |
+|-----------|---------|-----------------|
+| 0 | Team memory secrets error | **Never triggered** (TeamMemory stripped) |
+| 1 | old_string == new_string | - |
+| 2 | File in denied directory | **Never triggered** (Permissions stripped) |
+| 3 | File exists with empty old_string | - |
+| 4 | File does not exist | - |
+| 5 | .ipynb file | **Modify message**: "Notebook files (.ipynb) are not supported" (NotebookEditTool not implemented) |
+| 6 | File not read before edit | - |
+| 7 | File modified since read | - |
+| 8 | String not found | - |
+| 9 | Multiple matches without replace_all | - |
+| 10 | File too large (>1GiB) | - |
+
+**AgentLoop Simplification**:
+- Error codes 0, 2 will never trigger (TeamMemory, Permissions stripped)
+- Error code 5 message should be modified since NotebookEditTool is not implemented
 
 ---
 
@@ -236,6 +268,12 @@ export async function glob(
 | `CLAUDE_CODE_GLOB_HIDDEN` | `true` | Include hidden files |
 | `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS` | 20 (WSL: 60) | Timeout |
 
+### Result Sorting
+
+- **Production**: Sort by modification time (most recent first)
+- **Test environment** (`NODE_ENV=test`): Sort alphabetically for determinism
+- **Tie-breaker**: Alphabetical order for files with same mtime
+
 ### Features to Strip
 
 - Permission context (toolPermissionContext)
@@ -258,7 +296,10 @@ export async function glob(
 {
   pattern: { type: 'string', description: 'The regex pattern to search' },
   path: { type: 'string', description: 'File or directory to search. Defaults to cwd.' },
-  glob: { type: 'string', description: 'Glob pattern filter (e.g. "*.js", "*.{ts,tsx}")' },
+  glob: { 
+    type: 'string', 
+    description: 'Glob pattern filter (e.g. "*.js", "*.{ts,tsx}"). Supports space/comma separation.'
+  },
   output_mode: { 
     type: 'string', 
     enum: ['content', 'files_with_matches', 'count'],
@@ -268,12 +309,37 @@ export async function glob(
   '-A': { type: 'number', description: 'Lines after match' },
   '-C': { type: 'number', description: 'Context lines (alias)' },
   context: { type: 'number', description: 'Context lines' },
-  '-n': { type: 'boolean', default: true, description: 'Show line numbers' },
+  '-n': { 
+    type: 'boolean', 
+    default: true, 
+    description: 'Show line numbers (content mode only, ignored in other modes)' 
+  },
   '-i': { type: 'boolean', description: 'Case insensitive' },
   type: { type: 'string', description: 'File type (js/py/rust/go/java etc.)' },
-  head_limit: { type: 'number', default: 250, description: 'Limit output. 0=unlimited.' },
+  head_limit: { 
+    type: 'number', 
+    default: 250, 
+    description: 'Limit output. Default 250. Pass 0 for unlimited.' 
+  },
   offset: { type: 'number', default: 0, description: 'Skip first N results' },
   multiline: { type: 'boolean', description: 'Enable multiline mode (. matches \\n)' }
+}
+```
+
+### glob Parameter Parsing
+
+```typescript
+// Space separated: "*.js *.ts" → ["*.js", "*.ts"]
+// Comma separated: "*.js,*.ts" → ["*.js", "*.ts"]
+// Brace protected: "*.{ts,tsx}" → ["*.{ts,tsx}"] (not split)
+const globPatterns: string[] = []
+const rawPatterns = glob.split(/\s+/)
+for (const rawPattern of rawPatterns) {
+  if (rawPattern.includes('{') && rawPattern.includes('}')) {
+    globPatterns.push(rawPattern)  // Preserve brace patterns
+  } else {
+    globPatterns.push(...rawPattern.split(',').filter(Boolean))
+  }
 }
 ```
 
@@ -345,7 +411,15 @@ const VCS_DIRECTORIES_TO_EXCLUDE = [
 | `builtin` | Vendored binary | `vendor/ripgrep/{arch}-{platform}/rg` |
 | `embedded` | Bun bundled | Bun with argv0='rg' |
 
-**AgentLoop**: Use `system` mode only (user installs ripgrep).
+**AgentLoop Decision**: Use `system` mode only (user installs ripgrep).
+
+**Code Simplification Option**:
+- Can remove `builtin`/`embedded` mode logic from `ripgrep.ts`
+- Remove `getRipgrepConfig()` memoization, always use `rg`
+- Remove `codesignRipgrepIfNecessary()` (only for builtin mode)
+- Remove `isInBundledMode()` check
+
+**Or Keep Full Code**: Preserve all modes for future vendor binary option. Recommendation: simplify for now, add vendor binary later if needed.
 
 ### Error Handling
 
@@ -434,11 +508,13 @@ agentloop/src/
 
 ### npm Packages
 
-| Package | Purpose | Version |
+| Package | Version | Purpose |
 |---------|---------|---------|
-| `diff` | Patch generation | latest |
-| `lodash-es` | memoize (ripgrep.ts) | latest |
-| `glob` npm package | **NOT USED** - use ripgrep instead | - |
+| `diff` | ^5.2.0 | Patch generation (`structuredPatch`, `createPatch`) |
+| `lodash-es` | ^4.17.21 | `memoize` (ripgrep.ts), `uniqBy` (tool dedup) |
+| `glob` npm package | - | **NOT USED** - use ripgrep instead |
+
+**Note**: Specify exact versions to avoid future breaking changes.
 
 ### System Dependencies
 
