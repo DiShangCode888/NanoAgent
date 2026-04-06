@@ -90,6 +90,43 @@ interface ToolResult {
 | **Similar file suggestion** | `FileEditTool.ts:230-238` | Suggest similar filename on ENOENT |
 | **Empty string validation** | `FileEditTool.ts:224-264` | Handle new file vs edit case |
 
+### Desanitization (Multi-Provider Compatibility)
+
+**Problem**: Anthropic API sanitizes specific XML-like tags, model outputs sanitized versions. FileEditTool must desanitize to match original strings in files.
+
+**Sanitized Tags**:
+```typescript
+const DESANITIZATIONS: Record<string, string> = {
+  '<fnr>': '<function_results>',
+  '<n>': '<name>',
+  '</n>': '</name>',
+  '<o>': '<output>',
+  '</o>': '</output>',
+  '<e>': '<error>',
+  '\n\nH:': '\n\nHuman:',
+  '\n\nA:': '\n\nAssistant:',
+  // ... more mappings in utils.ts:531-550
+}
+```
+
+**Solution**: Always attempt desanitization (no side effects for non-Anthropic providers):
+- Exact match first
+- If not found, try desanitized match
+- Sanitized strings rarely appear in normal code, so no false positives for OpenAI/DeepSeek/etc.
+
+```typescript
+export function findActualString(fileContent: string, searchString: string): string | null {
+  // Exact match first
+  if (fileContent.includes(searchString)) return searchString
+  
+  // Try desanitization (for Anthropic API compatibility)
+  const { result: desanitized } = desanitizeMatchString(searchString)
+  if (fileContent.includes(desanitized)) return desanitized
+  
+  return null
+}
+```
+
 ### Features to Strip
 
 | Feature | Reason |
